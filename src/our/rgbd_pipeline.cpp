@@ -24,10 +24,15 @@ PipelineConfig checkedConfig(const PipelineConfig &config) {
         throw std::invalid_argument("Upstream features use eight pyramid levels with scale 1.3");
     return config;
 }
+std::unique_ptr<execution_context> makeContext(const PipelineConfig &config) {
+    if (config.threads == 0U) return std::make_unique<execution_context>(config.mode);
+    return std::make_unique<execution_context>(config.mode, config.threads);
+}
 } // namespace
 
 RgbdPipeline::RgbdPipeline(const PipelineConfig &config)
-    : config_(checkedConfig(config)), map_(createMap(config_.camera, config_.mapping)) {}
+    : config_(checkedConfig(config)), context_(makeContext(config_)),
+      map_(createMap(config_.camera, config_.mapping)) {}
 
 Pose RgbdPipeline::recordedPose(size_t index) const {
     const auto &record = map_.frameRecords.at(index);
@@ -51,7 +56,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
     if (local.keyframeIds.empty())
         local = selectLocalMap(map_, map_.keyframes.at(map_.lastKeyframeId).landmarkIds);
     tracking.referenceKeyframeId = local.referenceKeyframeId;
-    const auto visible = findVisibleLandmarks(map_, local, initialPose, map_.camera, config_.mode);
+    const auto visible = findVisibleLandmarks(map_, local, initialPose, map_.camera, *context_);
     std::vector<MapCandidate> candidates;
     std::vector<cv::Point3d> points;
     std::vector<int> ids;
@@ -177,7 +182,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
     }
 
     start = Clock::now();
-    result.mapping = updateMap(map_, mapped, tracking, config_.mode);
+    result.mapping = updateMap(map_, mapped, tracking, *context_);
     result.mappingSeconds = secondsSince(start);
     result.initialized = result.mapping.initialized;
     result.tracked = result.initialized || tracking.ok;

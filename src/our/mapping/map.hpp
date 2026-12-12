@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution_context.hpp"
 #include "slam_types.hpp"
 
 namespace slam {
@@ -172,7 +173,7 @@ int insertKeyframe(Map &map, const Frame &frame, const Pose &T_cw);
 LocalMap selectLocalMap(const Map &map, const std::vector<int> &trackedLandmarkIds);
 std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap &localMap,
                                                   const Pose &predictedPose, const CameraIntrinsics &camera,
-                                                  ExecutionMode mode);
+                                                  const execution_context &context);
 int associateObservations(Map &map, int keyframeId, const TrackingResult &tracking);
 std::vector<int> createLandmarks(Map &map, int keyframeId, const std::vector<int> &unmatchedFeatures);
 void chooseRepresentativeDescriptor(Map &map, int landmarkId);
@@ -180,8 +181,10 @@ int cullLandmarks(Map &map, int currentKeyframeId);
 void updateCovisibility(Map &map, int keyframeId);
 
 // ---- Local mapping steps from Sec. VI that the plan table folds into updateMap ----
-int triangulateNewLandmarks(Map &map, int keyframeId);
-int fuseLandmarksInNeighbors(Map &map, int keyframeId);
+// Both search in parallel on the context and apply the results in serial order (same result in
+// every mode and for any thread count).
+int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &context);
+int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &context);
 int cullKeyframes(Map &map, int currentKeyframeId);
 
 // ---- Map maintenance helpers ----
@@ -205,7 +208,8 @@ std::vector<int> featuresInArea(const Map &map, const Keyframe &keyframe, double
                                 int minLevel, int maxLevel);
 // Projection-based fusion (ORB-SLAM ORBmatcher::Fuse). Returns the number of fused points.
 int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &landmarkIds,
-                              double radiusFactor, bool checkReprojection, bool preferIncoming);
+                              double radiusFactor, bool checkReprojection, bool preferIncoming,
+                              const execution_context &context);
 // Matches landmarks to unassociated keypoints by projection with the given pose
 // (ORB-SLAM ORBmatcher::SearchByProjection). Fills matchedLandmarks, returns new matches.
 int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_cw,

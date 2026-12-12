@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "execution_context.hpp"
 #include "map.hpp"
 
 namespace slam {
@@ -66,20 +67,20 @@ struct LandmarkRefinement {
 ObservationResidual evaluateObservation(const Pose &T_cw, const Vec3 &point, const BAObservation &obs,
                                         const CameraIntrinsics &camera, bool withJacobians);
 void computeObservationResiduals(const BAProblem &problem, std::vector<ObservationResidual> &out,
-                                 bool withJacobians, ExecutionMode mode);
+                                 bool withJacobians, const execution_context &context);
 
 // Builds the local window of Sec. VI-D: the keyframe, its covisible keyframes and all their
 // points are optimized; other keyframes observing those points are included but fixed.
 BAProblem buildLocalBAProblem(const Map &map, int keyframeId);
 // Runs Levenberg-Marquardt on the problem. Returns the final (robust) cost.
-double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, ExecutionMode mode);
+double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, const execution_context &context);
 
-BAResult localBundleAdjustment(Map &map, int keyframeId, ExecutionMode mode);
+BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context &context);
 
 // Plan functions: refine one point with fixed poses / refine independent points.
 // refineLandmark only computes; refineLandmarks writes results to the map after all are done.
-LandmarkRefinement refineLandmark(const Map &map, int landmarkId, ExecutionMode mode = ExecutionMode::Serial);
-int refineLandmarks(Map &map, const LocalMap &localMap, ExecutionMode mode);
+LandmarkRefinement refineLandmark(const Map &map, int landmarkId, ExecutionMode mode);
+int refineLandmarks(Map &map, const LocalMap &localMap, const execution_context &context);
 
 // Mean pixel reprojection error over all observations of the given landmarks.
 double meanReprojectionError(const Map &map, const std::vector<int> &landmarkIds);

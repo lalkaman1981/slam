@@ -37,8 +37,10 @@ struct PlaneSequence {
     cv::Mat image(int shift) const { return texture(cv::Rect(32 - shift, 0, width, height)).clone(); }
 };
 
-slam::PipelineConfig configuration(slam::ExecutionMode mode) {
+// threads: 0 selects default_thread_count() in parallel mode.
+slam::PipelineConfig configuration(slam::ExecutionMode mode, std::size_t threads) {
     slam::PipelineConfig config;
+    config.threads = threads;
     config.camera.width = PlaneSequence::width;
     config.camera.height = PlaneSequence::height;
     config.camera.fx = config.camera.fy = 300.0;
@@ -133,8 +135,8 @@ void testExports(const slam::Map &map) {
     std::filesystem::remove_all(dir);
 }
 
-slam::Pose testPipeline(const PlaneSequence &sequence, slam::ExecutionMode mode) {
-    const auto config = configuration(mode);
+slam::Pose testPipeline(const PlaneSequence &sequence, slam::ExecutionMode mode, std::size_t threads) {
+    const auto config = configuration(mode, threads);
     slam::RgbdPipeline pipeline(config);
     std::size_t tracked = 0;
     slam::Pose last;
@@ -170,7 +172,8 @@ slam::Pose testPipeline(const PlaneSequence &sequence, slam::ExecutionMode mode)
     check(pipeline.map().frameRecords.size() == tracked, "tracked trajectory records are incomplete");
     checkAssociations(pipeline.map());
     testExports(pipeline.map());
-    std::cout << "pipeline mode=" << static_cast<int>(mode) << ": " << tracked << " tracked frames, "
+    std::cout << "pipeline mode=" << static_cast<int>(mode) << " threads=" << threads << ": " << tracked
+              << " tracked frames, "
               << pipeline.map().keyframes.size() << " keyframes\n";
     return last;
 }
@@ -205,7 +208,7 @@ void testDefaultPipeline(const PlaneSequence &sequence) {
 }
 
 void testRejectedInput(const PlaneSequence &sequence) {
-    auto invalidConfig = configuration(slam::ExecutionMode::Serial);
+    auto invalidConfig = configuration(slam::ExecutionMode::Serial, 0);
     invalidConfig.mapping.levels = -1;
     bool rejectedConfig = false;
     try {
@@ -214,7 +217,7 @@ void testRejectedInput(const PlaneSequence &sequence) {
         rejectedConfig = true;
     }
     check(rejectedConfig, "negative pyramid levels were not rejected before allocation");
-    invalidConfig = configuration(slam::ExecutionMode::Serial);
+    invalidConfig = configuration(slam::ExecutionMode::Serial, 0);
     invalidConfig.camera.fx = 0.0;
     rejectedConfig = false;
     try {
@@ -223,7 +226,7 @@ void testRejectedInput(const PlaneSequence &sequence) {
         rejectedConfig = true;
     }
     check(rejectedConfig, "zero focal length was accepted");
-    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial));
+    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial, 0));
     bool rejected = false;
     try {
         pipeline.process(sequence.image(0), cv::Mat(8, 8, CV_16UC1), 0.0);
@@ -258,11 +261,12 @@ void testRejectedInput(const PlaneSequence &sequence) {
 // recovered from the actual descriptors/depth, then correction must fuse points and add
 // an independently verified loop constraint while keeping the origin fixed.
 void testLoopCandidateConsistency(const PlaneSequence &sequence) {
-    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial));
+    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial, 0));
     check(pipeline.process(sequence.image(0), sequence.depth, 0.0).initialized,
           "loop search fixture initialization");
     for (const auto mode :
          {slam::ExecutionMode::Serial, slam::ExecutionMode::SerialSimd, slam::ExecutionMode::Parallel}) {
+        const slam::execution_context context(mode);
         slam::Map map = pipeline.map();
         map.config.keyframesBetweenLoops = 0;
         map.config.loopMinKeyframeGap = 2;
@@ -286,7 +290,7 @@ void testLoopCandidateConsistency(const PlaneSequence &sequence) {
                 if (duplicateIds[index] >= 0)
                     slam::addObservation(map, duplicateIds[index], current, static_cast<int>(index));
             slam::updateCovisibility(map, current);
-            const auto result = slam::runLoopClosing(map, current, mode);
+            const auto result = slam::runLoopClosing(map, current, context);
             if (visit == 0)
                 check(!result.closed, "loop closed before temporal consistency was established");
             else {
@@ -299,7 +303,7 @@ void testLoopCandidateConsistency(const PlaneSequence &sequence) {
 }
 
 void testLoopCorrection(const PlaneSequence &sequence) {
-    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial));
+    slam::RgbdPipeline pipeline(configuration(slam::ExecutionMode::Serial, 0));
     check(pipeline.process(sequence.image(0), sequence.depth, 0.0).initialized,
           "loop fixture initialization");
     slam::Map map = pipeline.map();
@@ -311,12 +315,13 @@ void testLoopCorrection(const PlaneSequence &sequence) {
     drift.t[0] = 0.12;
     const int current = slam::insertKeyframe(map, revisit, drift);
     slam::createLandmarks(map, current, slam::unmatchedFeatures(map, current));
-    const auto geometry = slam::computeLoopGeometry(map, current, origin, slam::ExecutionMode::Serial);
+    const slam::execution_context serial(slam::ExecutionMode::Serial);
+    const auto geometry = slam::computeLoopGeometry(map, current, origin, serial);
     check(slam::confirmLoopCandidate(map, current, geometry), "real descriptor/depth revisit did not verify");
     auto badGeometry = geometry;
     badGeometry.meanReprojectionChi2 = 20.0;
     check(!slam::confirmLoopCandidate(map, current, badGeometry), "poor loop geometry was accepted");
-    const auto corrected = slam::correctLoop(map, current, geometry, slam::ExecutionMode::Serial);
+    const auto corrected = slam::correctLoop(map, current, geometry, serial);
     check(corrected.closed && corrected.loopEdgesInGraph > 0, "verified loop missing from pose graph");
     check(corrected.fusedLandmarks > 30, "loop duplicates were not fused");
     check(corrected.graph.finalChi2 <= corrected.graph.initialChi2 + 1e-10, "pose graph cost increased");
@@ -332,7 +337,7 @@ void testLoopCorrection(const PlaneSequence &sequence) {
     newPose.t[1] += 0.2;
     const slam::Vec3 cameraPoint = slam::transformPoint(oldPose, landmark.position);
     map.keyframes.at(reference).T_cw = newPose;
-    slam::applyMapCorrection(map, {{reference, oldPose}}, {{reference, newPose}}, -2);
+    slam::applyMapCorrection(map, {{reference, oldPose}}, {{reference, newPose}}, -2, serial);
     check(slam::norm(slam::transformPoint(newPose, landmark.position) - cameraPoint) < 1e-10,
           "map correction changed reference-camera point coordinates");
 
@@ -354,11 +359,15 @@ int main() {
         const PlaneSequence sequence;
         testRejectedInput(sequence);
         testDefaultPipeline(sequence);
-        const auto serial = testPipeline(sequence, slam::ExecutionMode::Serial);
-        const auto simd = testPipeline(sequence, slam::ExecutionMode::SerialSimd);
-        const auto parallel = testPipeline(sequence, slam::ExecutionMode::Parallel);
+        const auto serial = testPipeline(sequence, slam::ExecutionMode::Serial, 0);
+        const auto simd = testPipeline(sequence, slam::ExecutionMode::SerialSimd, 0);
         check(slam::norm(serial.t - simd.t) < 1e-5, "SIMD changed the recovered trajectory");
-        check(slam::norm(serial.t - parallel.t) < 1e-5, "parallel mode changed the recovered trajectory");
+        // Parallel mapping gives the serial pose bit for bit, for any thread count.
+        for (const std::size_t threads : {1U, 2U, 3U, 8U}) {
+            const auto parallel = testPipeline(sequence, slam::ExecutionMode::Parallel, threads);
+            check(parallel.R.data == serial.R.data && parallel.t.data == serial.t.data,
+                  "parallel mode changed the recovered trajectory");
+        }
         testLoopCandidateConsistency(sequence);
         testLoopCorrection(sequence);
         std::cout << "RGB-D pipeline tests passed\n";

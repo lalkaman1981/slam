@@ -1,6 +1,6 @@
 # Pipeline benchmarks in the lab3 style: every operation is built once per variant and
 # written to bench/compiled/<operation>_<variant>; bench/run_benchmarks.py drives them.
-#   <op>_serial, <op>_simd: our code in that execution mode
+#   <op>_serial, <op>_simd, <op>_parallel: our code in that execution mode
 #   <op>_opencv:            the OpenCV counterpart (see BENCHMARK.md)
 # The binaries and all the code they measure are compiled with -O2. A target option comes
 # after the build-type flags on the command line, so it overrides Release's -O3.
@@ -20,6 +20,8 @@ add_library(bench_slam STATIC
         ${SLAM_ROOT}/src/our/feature_extractor.cpp
         ${SLAM_ROOT}/src/our/processor.cpp
         ${SLAM_ROOT}/src/our/pose_estimation.cpp
+        ${BENCH_MAPPING_DIR}/thread_pool.cpp
+        ${BENCH_MAPPING_DIR}/execution_context.cpp
         ${BENCH_MAPPING_DIR}/linalg.cpp
         ${BENCH_MAPPING_DIR}/se3.cpp
         ${BENCH_MAPPING_DIR}/integration_adapters.cpp
@@ -37,8 +39,8 @@ target_compile_options(bench_slam PRIVATE ${BENCH_OPTIMIZATION})
 set(BENCH_OPERATIONS features pose mapping pipeline)
 set(BENCH_VARIANTS_features serial opencv)
 set(BENCH_VARIANTS_pose serial opencv)
-set(BENCH_VARIANTS_mapping serial simd opencv)
-set(BENCH_VARIANTS_pipeline serial opencv)
+set(BENCH_VARIANTS_mapping serial simd parallel opencv)
+set(BENCH_VARIANTS_pipeline serial parallel opencv)
 
 foreach (operation IN LISTS BENCH_OPERATIONS)
     foreach (variant IN LISTS BENCH_VARIANTS_${operation})

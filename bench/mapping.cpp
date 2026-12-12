@@ -22,9 +22,10 @@ long long run(const std::string& path) {
     for (size_t r = 0; r < system.n; ++r)
         for (size_t c = 0; c < system.n; ++c) A(r, c) = system.A[r * system.n + c];
     std::vector<double> x;
+    const slam::execution_context context(bench_mode);
 
     auto start_time = get_current_time_fenced();
-    const bool solved = slam::solveCholesky(A, system.b, x, bench_mode);
+    const bool solved = slam::solveCholesky(A, system.b, x, context);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 

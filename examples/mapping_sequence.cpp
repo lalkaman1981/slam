@@ -163,14 +163,14 @@ RecordedFrame recordFrame(const Scene &scene, int k, const CameraIntrinsics &cam
 // Stand-in for person 2's trackFrame: predicted pose from drifting odometry, then local-map
 // matching by projection (selectLocalMap + findVisibleLandmarks from module 3).
 TrackingResult simulateTracking(const Map &map, const Frame &frame, const Pose &predicted,
-                                const std::vector<int> &previousTracked, ExecutionMode mode) {
+                                const std::vector<int> &previousTracked, const execution_context &context) {
     TrackingResult result;
     result.T_cw = predicted;
     result.landmarkIds.assign(frame.keypoints.size(), -1);
     const LocalMap local = selectLocalMap(map, previousTracked);
     result.referenceKeyframeId = local.referenceKeyframeId;
     const std::vector<VisibleLandmark> visible =
-        findVisibleLandmarks(map, local, predicted, map.camera, mode);
+        findVisibleLandmarks(map, local, predicted, map.camera, context);
 
     constexpr int kCell = 32;
     const int cols = map.camera.width / kCell + 1;
@@ -252,7 +252,7 @@ std::vector<int> allLandmarkIds(const Map &map) {
     return ids;
 }
 
-double runSequence(const std::filesystem::path &outputDir, int frames, ExecutionMode mode) {
+double runSequence(const std::filesystem::path &outputDir, int frames, const execution_context &context) {
     std::filesystem::create_directories(outputDir);
 
     std::mt19937 rng(42);
@@ -286,11 +286,11 @@ double runSequence(const std::filesystem::path &outputDir, int frames, Execution
                 noise[q] = 0.003 * unit(rng);
             noise[1] += 0.002;
             estimate = composePose(composePose(expSE3(noise), gtRelative), estimate);
-            tracking = simulateTracking(map, frame, estimate, previousTracked, mode);
+            tracking = simulateTracking(map, frame, estimate, previousTracked, context);
         }
 
         const auto start = std::chrono::steady_clock::now();
-        const MapUpdateResult update = updateMap(map, frame, tracking, mode);
+        const MapUpdateResult update = updateMap(map, frame, tracking, context);
         mapTime += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
         if (update.keyframeInserted) {
@@ -341,7 +341,7 @@ double runSequence(const std::filesystem::path &outputDir, int frames, Execution
     const double before = meanReprojectionError(map, ids);
     LocalMap whole;
     whole.landmarkIds = ids;
-    const int refined = refineLandmarks(map, whole, mode);
+    const int refined = refineLandmarks(map, whole, context);
     std::cout << "structure-only refinement: " << refined << " points improved, mean reprojection error "
               << before << " -> " << meanReprojectionError(map, ids) << " px\n";
     std::cout << "updateMap time: " << mapTime << " s total, " << mapTime / frames * 1000.0
@@ -362,22 +362,27 @@ int main(int argc, char *argv[]) {
         std::filesystem::path outputDir = "mapping-output";
         int frames = 360;
         std::string modeName = "serial";
+        std::size_t threads = 0; // 0: default_thread_count() in parallel mode
         bool outputSet = false;
         for (int i = 1; i < argc; ++i) {
             const std::string argument = argv[i];
             if (argument == "--help") {
                 std::cout << "Usage: slam_mapping_sequence [output-directory] [--frames N] "
-                             "[--mode serial|serial_simd|parallel|all]\n"
+                             "[--mode serial|serial_simd|parallel|all] [--threads N]\n"
                              "The synthetic camera completes a loop at frame 300.\n";
                 return 0;
             }
-            if (argument == "--frames" || argument == "--mode") {
+            if (argument == "--frames" || argument == "--mode" || argument == "--threads") {
                 if (++i >= argc) throw std::invalid_argument("Missing value after " + argument);
-                if (argument == "--frames") {
+                if (argument == "--frames" || argument == "--threads") {
                     std::size_t consumed = 0;
-                    frames = std::stoi(argv[i], &consumed);
-                    if (consumed != std::string(argv[i]).size() || frames <= 0)
-                        throw std::invalid_argument("--frames must be a positive integer");
+                    const int value = std::stoi(argv[i], &consumed);
+                    if (consumed != std::string(argv[i]).size() || value <= 0)
+                        throw std::invalid_argument(argument + " must be a positive integer");
+                    if (argument == "--frames")
+                        frames = value;
+                    else
+                        threads = static_cast<std::size_t>(value);
                 } else
                     modeName = argv[i];
             } else if (!argument.starts_with("--") && !outputSet) {
@@ -399,8 +404,14 @@ int main(int argc, char *argv[]) {
             std::cout << "Mapping mode: " << name << '\n';
             if (mode == slam::ExecutionMode::SerialSimd)
                 std::cerr << "serial_simd backend: " << slam::simdBackendName() << '\n';
+            // The context, and with it the thread pool, is created outside the timed mapping calls.
+            const bool parallel = mode == slam::ExecutionMode::Parallel;
+            const slam::execution_context context(mode, parallel && threads != 0 ? threads
+                                                        : parallel             ? slam::default_thread_count()
+                                                                               : std::size_t{1});
+            if (parallel) std::cout << "Mapping threads: " << context.thread_count() << '\n';
             const double elapsed =
-                runSequence(modeName == "all" ? outputDir / name : outputDir, frames, mode);
+                runSequence(modeName == "all" ? outputDir / name : outputDir, frames, context);
             if (name == "serial") serialTime = elapsed;
             if (modeName == "all")
                 std::cout << "Mapping speedup vs serial: " << serialTime / elapsed << "x\n";

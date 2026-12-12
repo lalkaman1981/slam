@@ -42,16 +42,17 @@ struct LoopClosureResult {
 // Sec. VII-A: score against covisible neighbours (theta_min = 30) gives s_min; older keyframes
 // scoring at least s_min and not connected to the keyframe are candidates; a candidate is accepted
 // after three consecutive group extensions (four detections). Updates map.consistentGroups.
-std::vector<int> findLoopCandidates(Map &map, int keyframeId, ExecutionMode mode);
+std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_context &context);
 
 // Sec. VII-B: descriptor matches against the candidate, geometric verification, then guided
 // search of the loop-side map points with the estimated transformation.
-LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId, ExecutionMode mode);
+LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId, const execution_context &context);
 // Fixed-scale form of the paper's bidirectional Sim(3) refinement. Matched IDs are
 // candidate-side landmarks indexed by current keypoint; rejected entries become -1.
 // The map is read-only and the pose maps candidate-camera coordinates to current.
 int refineLoopTransform(const Map &map, int keyframeId, int candidateId,
-                        std::vector<int> &matchedLandmarkIds, Pose &T_current_candidate, ExecutionMode mode);
+                        std::vector<int> &matchedLandmarkIds, Pose &T_current_candidate,
+                        const execution_context &context);
 // Checks the number, image distribution and alignment quality of the loop correspondences.
 bool confirmLoopCandidate(const Map &map, int keyframeId, const LoopGeometry &geometry);
 
@@ -62,13 +63,16 @@ PoseGraph buildEssentialGraph(const Map &map, int currentId, int loopId,
                               const std::map<int, std::set<int>> &loopConnections);
 
 // Moves every map point with the correction of its reference keyframe (Sec. VII-D).
+// Each point is independent, so Parallel splits the points over the context's threads.
 void applyMapCorrection(Map &map, const std::map<int, Pose> &oldPoses, const std::map<int, Pose> &newPoses,
-                        int currentKeyframeId);
+                        int currentKeyframeId, const execution_context &context);
 
 // Sec. VII-C + VII-D: pose propagation, loop fusion, essential graph optimization.
-LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geometry, ExecutionMode mode);
+LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geometry,
+                              const execution_context &context);
 
-// Full loop closing step for a new keyframe.
-LoopClosureResult runLoopClosing(Map &map, int keyframeId, ExecutionMode mode);
+// Full loop closing step for a new keyframe. Candidates are checked in parallel; each check may
+// use the same context again (parallel_for allows nesting).
+LoopClosureResult runLoopClosing(Map &map, int keyframeId, const execution_context &context);
 
 } // namespace slam

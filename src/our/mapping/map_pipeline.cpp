@@ -39,7 +39,8 @@ void updateTrackingCounters(Map &map, const TrackingResult &tracking) {
 
 } // namespace
 
-MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking, ExecutionMode mode) {
+MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking,
+                          const execution_context &context) {
     MapUpdateResult result;
     if (map.keyframes.empty()) {
         result.keyframeId = initializeMap(map, frame);
@@ -68,12 +69,12 @@ MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tr
         updateCovisibility(map, kfId);
         // Sec. VI-B .. VI-E.
         result.culledLandmarks = cullLandmarks(map, kfId);
-        result.triangulated = triangulateNewLandmarks(map, kfId);
-        result.fused = fuseLandmarksInNeighbors(map, kfId);
-        result.localBA = localBundleAdjustment(map, kfId, mode);
+        result.triangulated = triangulateNewLandmarks(map, kfId, context);
+        result.fused = fuseLandmarksInNeighbors(map, kfId, context);
+        result.localBA = localBundleAdjustment(map, kfId, context);
         result.culledKeyframes = cullKeyframes(map, kfId);
         // Sec. VII.
-        result.loop = runLoopClosing(map, kfId, mode);
+        result.loop = runLoopClosing(map, kfId, context);
     }
 
     const Keyframe &ref = map.keyframes.at(referenceId);

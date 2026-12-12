@@ -27,27 +27,44 @@ ctest --test-dir build/integration --output-on-failure
 
 If OpenCV is outside the normal search path, add
 `-DOpenCV_DIR=/path/to/opencv/lib/cmake/opencv4`. In this workspace a minimal OpenCV
-4.11 build was installed in `/private/tmp/slam-opencv`, so the actual configure command is:
+4.11 build is installed in `~/.local/opencv-4.11.0` (see `bench/BENCHMARK.md`), so the
+actual configure command is:
 
 ```sh
 cmake -S integration -B build/integration \
-  -DOpenCV_DIR=/private/tmp/slam-opencv/lib/cmake/opencv4 \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
   -DCMAKE_BUILD_TYPE=Release
 ```
 
-That temporary dependency can be removed by the OS; use a permanent OpenCV installation
-for ongoing development. To check memory and undefined behavior:
+Person 3's sources are compiled with `-Wall -Wextra -Wpedantic`. To check memory and
+undefined behavior:
 
 ```sh
 cmake -S integration -B build/integration-asan \
-  -DOpenCV_DIR=/private/tmp/slam-opencv/lib/cmake/opencv4 \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
   -DCMAKE_BUILD_TYPE=Debug -DSLAM_SANITIZERS=ON
 cmake --build build/integration-asan -j 8
 ctest --test-dir build/integration-asan --output-on-failure
 ```
 
+To check the parallel mode for data races, use a separate ThreadSanitizer build
+(`SLAM_TSAN` cannot be combined with `SLAM_SANITIZERS`):
+
+```sh
+cmake -S integration -B build/integration-tsan \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSLAM_TSAN=ON
+cmake --build build/integration-tsan -j 8
+ctest --test-dir build/integration-tsan --output-on-failure
+```
+
+OpenCV itself is not instrumented. On December 3, 2026 all seven test suites and the full
+360-frame `slam_mapping_sequence --mode parallel --threads 8` run (with its loop closure)
+finished under ThreadSanitizer with no reports.
+
 The test suites cover the current upstream pose implementation, conversion conventions,
-finite-difference BA Jacobians, SIMD/parallel parity and convergence, real image extraction
+finite-difference BA Jacobians, SIMD parity and convergence, exact parallel parity for
+1, 2, 3 and 8 threads, the thread pool, real image extraction
 through tracking and mapping, default settings, lost tracking and relocalization,
 loop candidate consistency and correction, landmark fusion/culling, and exports.
 The remote's old `pose_estimation_core_tests.cpp` references headers absent from that
@@ -66,6 +83,9 @@ build/integration/slam_rgbd /path/to/dataset /path/to/output \
   --fx 517.3 --fy 516.5 --cx 318.6 --cy 255.3 \
   --depth-scale 5000 --mode serial
 ```
+
+`--mode parallel` runs mapping on several threads; `--threads N` sets how many, counting
+the main thread (default: the hardware threads, at most 8).
 
 Image dimensions come from the first RGB frame. Depth units default to 5000 per metre;
 another `--depth-scale` is converted at the input boundary, with invalid depths kept zero.
@@ -120,7 +140,7 @@ provides serial extraction and tracking, and those remain serial in every run.
 | --- | --- |
 | `serial` | Scalar observations, optimization and map operations |
 | `serial_simd` | Two-lane FP64 vectors for projection, residuals/Jacobians, loop refinement, Schur products and Cholesky dot products; scalar tails |
-| `parallel` | Independent observation/point/edge/candidate jobs; private BA accumulators and deterministic ordered reductions; shared-map writes after workers join |
+| `parallel` | A thread pool started once per pipeline (`execution_context`). Split over threads: BA residuals, normal equations, Schur complement and point updates, the Cholesky factorization of large systems, landmark refinement, visible-landmark search, triangulation search and checks, fusion search, map correction, pose-graph linearization and loop candidates. Map changes are applied in serial order |
 
 `serial_simd` runs on every platform. The backend is chosen at compile time:
 
@@ -139,9 +159,31 @@ Checked so far: all three backends on Apple arm64 and on x86-64 (Rosetta), and a
 compile of the portable backend for 32-bit ARM. MSVC, RISC-V, POWER and WebAssembly
 builds have not been run.
 
-Parallel execution uses at most eight workers and runs small jobs serially to limit
-thread overhead. Output parity is checked numerically; tiny floating-point differences
-are expected from grouping sums differently.
+Parallel mode gives the same output as serial, bit for bit, for any thread count.
+`execution_context::parallel_for` splits a range into fixed chunks
+`[k * grain, (k + 1) * grain)` that do not depend on the number of threads. Each chunk
+writes only its own outputs, every sum is formed in the same order as in serial code, and
+map changes (new landmarks, fusion, observations) are applied in serial order after a
+parallel search. Small jobs, such as the 42-unknown pose graph in the benchmarks, run as
+one chunk on the calling thread. The tests compare parallel results with `==` for 1, 2, 3
+and 8 threads, and `cmp` finds `trajectory.txt`, `keyframe_trajectory.txt` and `map.ply`
+identical to serial on desk2 and on the synthetic sequence. `serial_simd` changes the
+order of some sums, so its results agree with serial to about 1e-11.
+
+Mapping time measured on December 3, 2026 (Apple M5 Max, Release build). Synthetic is the
+total `updateMap` time of `slam_mapping_sequence`, median of 3 runs; desk2 is the mapping
+time `slam_rgbd` prints for TUM fr1/desk2, one run each.
+
+| Mode | Threads | Synthetic (s) | desk2 (s) |
+| --- | --- | --- | --- |
+| `serial` | 1 | 2.50 | 5.05 |
+| `serial_simd` | 1 | 2.32 | 4.54 |
+| `parallel` | 2 | 1.71 | 3.64 |
+| `parallel` | 4 | 1.30 | 2.87 |
+| `parallel` | 8 | 1.16 | 2.69 |
+
+Extraction and tracking are serial in every mode. `bench/BENCHMARK.md` has the full setup
+and the comparison with the previous parallel mode.
 
 ```sh
 # End-to-end mapping on recorded synthetic features/poses with known ground truth:
@@ -150,13 +192,13 @@ build/integration/slam_mapping_sequence /tmp/slam-map-benchmark --mode all
 # Isolated residual/Jacobian throughput with numerical checks:
 build/integration/slam_mapping_bench
 
-# Native scalar/SIMD Cholesky solve with a known solution:
+# Native scalar/SIMD/parallel Cholesky solve with a known solution:
 build/integration/slam_mapping_bench --solver
 ```
 
 `slam_mapping_sequence` preserves the original 360-frame room trajectory. It supplies
 simulated tracking, so use `slam_rgbd` to exercise actual extraction and pose estimation.
-The benchmark reports kernel speedups, not whole-SLAM speedups. Use the same input,
+`slam_mapping_bench` measures single kernels; the table above has whole-run mapping times. Use the same input,
 configuration, compiler and machine when comparing modes.
 
 ## Paper scope and limits

@@ -56,13 +56,14 @@ std::vector<ImagePair> associate(const std::filesystem::path &dataset) {
 }
 
 void usage() {
-    std::cout << "Usage: slam_rgbd DATASET OUTPUT [--mode serial|serial_simd|parallel]\n"
+    std::cout << "Usage: slam_rgbd DATASET OUTPUT [--mode serial|serial_simd|parallel] [--threads N]\n"
                  "       [--fx N --fy N --cx N --cy N] [--features N] [--max-frames N]\n"
                  "       [--min-initial-points N] [--depth-scale N]\n\n"
                  "DATASET contains TUM rgb.txt/depth.txt plus registered images.\n"
                  "Defaults: fx=525 fy=525 cx=319.5 cy=239.5, depth-scale=5000 units/m.\n"
                  "Pass the sequence calibration; image size comes from the first RGB frame.\n"
-                 "The mode selects mapping only; imported extraction and tracking are serial.\n";
+                 "The mode selects mapping only; imported extraction and tracking are serial.\n"
+                 "--threads applies to parallel mode (default: hardware threads, at most 8).\n";
 }
 } // namespace
 
@@ -93,6 +94,10 @@ int main(int argc, char **argv) {
                     config.mode = slam::ExecutionMode::Parallel;
                 else
                     throw std::invalid_argument("Unknown mode: " + value);
+            } else if (option == "--threads") {
+                const int n = std::stoi(value);
+                if (n < 1) throw std::invalid_argument("--threads needs at least one thread");
+                config.threads = static_cast<size_t>(n);
             } else if (option == "--fx")
                 config.camera.fx = std::stod(value);
             else if (option == "--fy")

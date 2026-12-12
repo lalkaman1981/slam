@@ -34,8 +34,33 @@ bool invert3(const Mat3 &a, Mat3 &inverse) {
     return true;
 }
 
+namespace {
+
+// Columns factored together before the rows below them are computed.
+constexpr std::size_t cholesky_block_columns = 32;
+// Multiply-adds per parallel chunk. Smaller systems (local BA, about 100 unknowns) then run on
+// the calling thread; the pose graph of a long sequence (over 1000 unknowns) is split.
+constexpr std::size_t cholesky_chunk_work = 65536;
+
+// l(i, j) for j in [j0, j1) from the columns row i already holds. This is the same dot product as
+// the unblocked algorithm, so every entry is bit-identical whichever thread computes it.
+bool cholesky_row_block(const DenseMatrix &a, DenseMatrix &l, std::size_t i, std::size_t j0, std::size_t j1,
+                        ExecutionMode mode) {
+    for (std::size_t j = j0; j < j1; ++j) {
+        const double s = a(i, j) - detail::innerProduct(l.row(i).first(j), l.row(j).first(j), mode);
+        if (!std::isfinite(s)) {
+            return false;
+        }
+        l(i, j) = s / l(j, j);
+    }
+    return true;
+}
+
+} // namespace
+
 bool solveCholesky(const DenseMatrix &a, const std::vector<double> &b, std::vector<double> &x,
-                   ExecutionMode mode) {
+                   const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     const std::size_t n = a.rows();
     if (a.cols() != n || b.size() != n) return false;
     double scale = 0.0;
@@ -45,17 +70,29 @@ bool solveCholesky(const DenseMatrix &a, const std::vector<double> &b, std::vect
     }
     const double tolerance = std::numeric_limits<double>::epsilon() * scale * static_cast<double>(n);
     DenseMatrix l(n, n);
-    for (std::size_t j = 0; j < n; ++j) {
-        const auto prefix = l.row(j).first(j);
-        const double diag = a(j, j) - detail::innerProduct(prefix, prefix, mode);
-        if (!std::isfinite(diag) || diag <= tolerance) return false;
-        const double ljj = std::sqrt(diag);
-        l(j, j) = ljj;
-        for (std::size_t i = j + 1; i < n; ++i) {
-            const double s = a(i, j) - detail::innerProduct(l.row(i).first(j), prefix, mode);
-            if (!std::isfinite(s)) return false;
-            l(i, j) = s / ljj;
+    for (std::size_t j0 = 0; j0 < n; j0 += cholesky_block_columns) {
+        const std::size_t j1 = std::min(n, j0 + cholesky_block_columns);
+        // Diagonal block, column by column.
+        for (std::size_t j = j0; j < j1; ++j) {
+            const auto prefix = l.row(j).first(j);
+            const double diag = a(j, j) - detail::innerProduct(prefix, prefix, mode);
+            if (!std::isfinite(diag) || diag <= tolerance) return false;
+            l(j, j) = std::sqrt(diag);
+            for (std::size_t i = j + 1; i < j1; ++i) {
+                if (!cholesky_row_block(a, l, i, j, j + 1, mode)) return false;
+            }
         }
+        // The rows below the block depend only on the block and on their own earlier columns.
+        const std::size_t below = n - j1;
+        const std::size_t row_work = (j1 - j0) * (j0 + j1) / 2U; // multiply-adds per row below
+        std::vector<unsigned char> row_ok(below, 1U);
+        context.parallel_for(below, std::max<std::size_t>(1U, cholesky_chunk_work / row_work),
+                             [&a, &l, &row_ok, j0, j1, mode](std::size_t begin, std::size_t end) {
+                                 for (std::size_t r = begin; r < end; ++r) {
+                                     row_ok[r] = cholesky_row_block(a, l, j1 + r, j0, j1, mode) ? 1U : 0U;
+                                 }
+                             });
+        if (std::find(row_ok.begin(), row_ok.end(), 0U) != row_ok.end()) return false;
     }
     // Forward substitution L y = b, then backward L^T x = y.
     x.assign(n, 0.0);

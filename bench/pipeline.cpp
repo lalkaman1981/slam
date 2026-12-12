@@ -10,8 +10,9 @@
 
 // mapping step of both chains: one Gauss-Newton step of the pose graph over the sequence
 // (odometry edges, first pose fixed). The linearization is ours in both chains; the variants
-// differ in the linear solver only, because OpenCV has no SLAM mapping.
-slam::GraphSystem pose_graph_system(const std::vector<cv::Affine3d>& T_cw) {
+// differ in the linear solver only, because OpenCV has no SLAM mapping. In the parallel variant
+// only this mapping step runs on several threads; features and pose stay serial.
+slam::GraphSystem pose_graph_system(const std::vector<cv::Affine3d>& T_cw, const slam::execution_context& context) {
     slam::PoseGraph graph;
     for (size_t k = 0; k < T_cw.size(); ++k)
         slam::addGraphNode(graph, static_cast<int>(k), slam::toMappingPose(T_cw[k]), k == 0);
@@ -20,7 +21,7 @@ slam::GraphSystem pose_graph_system(const std::vector<cv::Affine3d>& T_cw) {
                                                       slam::inversePose(slam::toMappingPose(T_cw[k])));
         slam::addOdometryEdge(graph, static_cast<int>(k - 1), static_cast<int>(k), relative);
     }
-    return slam::linearizePoseGraph(graph, slam::ExecutionMode::Serial);
+    return slam::linearizePoseGraph(graph, context);
 }
 
 // a synthetic RGB-D sequence; measures the whole chain: features, matching and pose for every
@@ -40,6 +41,7 @@ long long run(const std::string& path) {
     std::vector<cv::Point3d> from, to, object;
     std::vector<cv::Point2d> image, inlier_image;
     size_t tracked = 0;
+    const slam::execution_context context(slam::ExecutionMode::Serial); // our linearization only
 
     auto start_time = get_current_time_fenced();
     orb->detectAndCompute(sequence.gray[0], cv::noArray(), previous_keypoints, previous_descriptors);
@@ -73,7 +75,7 @@ long long run(const std::string& path) {
         std::swap(previous_keypoints, keypoints);
         std::swap(previous_descriptors, descriptors);
     }
-    const auto system = pose_graph_system(T_cw);
+    const auto system = pose_graph_system(T_cw, context);
     const size_t n = system.b.size();
     const cv::Mat H(static_cast<int>(n), static_cast<int>(n), CV_64F, const_cast<double*>(system.H.row(0).data()));
     cv::Mat rhs = -cv::Mat(system.b, true);
@@ -87,6 +89,7 @@ long long run(const std::string& path) {
     orb_matches_t map_matches;
     std::vector<double> delta;
     size_t tracked = 0;
+    const slam::execution_context context(bench_mode);
 
     auto start_time = get_current_time_fenced();
     ::Frame previous{extractFeatures(sequence.gray[0], 1000), sequence.depth[0]};
@@ -105,10 +108,10 @@ long long run(const std::string& path) {
         tracked += track.status == TrackingStatus::OK;
         previous = std::move(current);
     }
-    const auto system = pose_graph_system(T_cw);
+    const auto system = pose_graph_system(T_cw, context);
     std::vector<double> rhs(system.b.size());
     for (size_t i = 0; i < rhs.size(); ++i) rhs[i] = -system.b[i];
-    const bool solved = slam::solveCholesky(system.H, rhs, delta, slam::ExecutionMode::Serial);
+    const bool solved = slam::solveCholesky(system.H, rhs, delta, context);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 

@@ -6,6 +6,7 @@
 #include <span>
 #include <vector>
 
+#include "execution_context.hpp"
 #include "execution_mode.hpp"
 
 namespace slam {
@@ -176,8 +177,10 @@ class DenseMatrix {
 
 // Solves a x = b using the lower triangle of symmetric positive definite a.
 // Returns false for invalid dimensions, non-finite inputs or non-positive pivots.
+// SerialSimd uses vector dot products; Parallel computes the rows below each block of
+// columns on the context's threads and gives the same result as Serial.
 bool solveCholesky(const DenseMatrix &a, const std::vector<double> &b, std::vector<double> &x,
-                   ExecutionMode mode = ExecutionMode::Serial);
+                   const execution_context &context);
 
 // Cyclic Jacobi eigen decomposition of a symmetric matrix.
 // Eigenvalues are sorted ascending; column k of `vectors` is the eigenvector of values[k].

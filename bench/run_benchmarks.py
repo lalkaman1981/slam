@@ -1,7 +1,7 @@
 """
 Generates synthetic inputs, runs every binary from compiled/ several times and plots the times.
-Each operation has one binary per variant: <op>_serial and <op>_simd run our code, <op>_opencv
-runs the OpenCV counterpart (BENCHMARK.md lists how the methods differ).
+Each operation has one binary per variant: <op>_serial, <op>_simd and <op>_parallel run our code,
+<op>_opencv runs the OpenCV counterpart (BENCHMARK.md lists how the methods differ).
 
 usage: python3 run_benchmarks.py [--operations features pose mapping pipeline] [--sizes features=500,1000 ...]
                                  [--runs 5] [--seed 42] [--results results]
@@ -29,12 +29,12 @@ RESULTS = HERE / "results"  # changed with --results
 VARIANTS = {
     "features": ["serial", "opencv"],
     "pose": ["serial", "opencv"],
-    "mapping": ["serial", "opencv", "simd"],
-    "pipeline": ["serial", "opencv"],
+    "mapping": ["serial", "opencv", "simd", "parallel"],
+    "pipeline": ["serial", "opencv", "parallel"],
 }
 LABELS = {"serial": "Serial Implementation (ours)", "simd": "SIMD Implementation (ours)",
-          "opencv": "OpenCV Implementation"}
-COLORS = {"serial": "tab:blue", "opencv": "tab:orange", "simd": "tab:green"}
+          "parallel": "Parallel Implementation (ours)", "opencv": "OpenCV Implementation"}
+COLORS = {"serial": "tab:blue", "opencv": "tab:orange", "simd": "tab:green", "parallel": "tab:red"}
 
 SIZES = {
     "features": list(range(500, 4000, 100)),   # side length of the square images
@@ -49,9 +49,9 @@ PLOTS = {
                  "Side length in pixels (square image, 2 frames)", "Extraction + Matching Time (ms)"),
     "pose": ("Serial vs OpenCV Pose Estimation Performance",
              "Number of correspondences (3D-3D pairs and 3D-2D observations)", "Pose Estimation Time (ms)"),
-    "mapping": ("Serial vs SIMD vs OpenCV Mapping (Cholesky Solve) Performance",
+    "mapping": ("Serial vs SIMD vs Parallel vs OpenCV Mapping (Cholesky Solve) Performance",
                 "System size (6 unknowns per keyframe)", "Cholesky Solve Time (ms)"),
-    "pipeline": ("Serial vs OpenCV Whole Pipeline Performance",
+    "pipeline": ("Serial vs Parallel vs OpenCV Whole Pipeline Performance",
                  f"Side length in pixels ({PIPELINE_FRAMES}-frame RGB-D sequence)", "Pipeline Time (ms)"),
 }
 

@@ -25,7 +25,10 @@ struct MapUpdateResult {
     LoopClosureResult loop;
 };
 
-MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking, ExecutionMode mode);
+// The context gives the execution mode and, for Parallel, the threads; its owner keeps it for
+// the whole sequence so the threads are started once.
+MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking,
+                          const execution_context &context);
 
 // Map points as an ASCII PLY point cloud.
 bool exportMap(const Map &map, const std::string &path);

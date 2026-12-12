@@ -43,36 +43,8 @@
 
 namespace slam::detail {
 
-// Fixed partitions and ordered reductions keep results independent of scheduling.
-inline std::size_t workerCount(std::size_t count, ExecutionMode mode, std::size_t grain = 64) {
-    if (mode != ExecutionMode::Parallel || count < grain * 2) return 1;
-    return std::min({std::size_t{8},
-                     std::max(std::size_t{1}, static_cast<std::size_t>(std::thread::hardware_concurrency())),
-                     count / grain});
-}
-
-template <typename Function> void runPartitions(std::size_t count, std::size_t workers, Function function) {
-    if (workers <= 1) {
-        function(0, count, 0);
-        return;
-    }
-    std::vector<std::exception_ptr> errors(workers);
-    std::vector<std::jthread> threads;
-    threads.reserve(workers);
-    for (std::size_t w = 0; w < workers; ++w) {
-        threads.emplace_back([&, w] {
-            try {
-                function(count * w / workers, count * (w + 1) / workers, w);
-            } catch (...) {
-                errors[w] = std::current_exception();
-            }
-        });
-    }
-    for (auto &thread : threads)
-        thread.join();
-    for (const auto &error : errors)
-        if (error) std::rethrow_exception(error);
-}
+// Work for ExecutionMode::Parallel is split by execution_context::parallel_for
+// (execution_context.hpp); this header holds the SIMD building blocks.
 
 // Two independent observations per vector. No approximate reciprocal or fast-math.
 struct Double2 {

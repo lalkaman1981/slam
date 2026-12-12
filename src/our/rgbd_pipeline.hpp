@@ -4,7 +4,9 @@
 #include "mapping/integration_adapters.hpp"
 #include "mapping/map_pipeline.hpp"
 
+#include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 
 namespace slam {
@@ -21,6 +23,9 @@ struct PipelineConfig {
         return config;
     }();
     ExecutionMode mode = ExecutionMode::Serial;
+    // Threads for ExecutionMode::Parallel, counting the calling thread. 0 means
+    // default_thread_count(); the other modes accept only 0 or 1.
+    std::size_t threads = 0;
     int maxFeatures = 1000;
     size_t relocalizationCandidates = 5;
 };
@@ -41,7 +46,8 @@ struct PipelineResult {
 
 // RGB-D images are registered to the calibrated pinhole camera; depth is CV_16UC1,
 // 5000 units/metre, as consumed by person 2. Input frames must have increasing times.
-// The mode selects person 3's implementation. Upstream modules remain serial.
+// The mode selects person 3's implementation. Upstream modules remain serial. For Parallel the
+// pipeline starts its threads once, in the constructor, and reuses them for every frame.
 class RgbdPipeline {
   public:
     explicit RgbdPipeline(const PipelineConfig &config = {});
@@ -54,6 +60,7 @@ class RgbdPipeline {
                                 const std::vector<int> &seedIds, bool relocalized);
 
     PipelineConfig config_;
+    std::unique_ptr<execution_context> context_; // owns the mapping threads; keeps the class movable
     Map map_;
     int nextFrameId_ = 0;
     std::optional<double> lastTimestamp_;

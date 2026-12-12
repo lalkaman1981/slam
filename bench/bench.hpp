@@ -14,6 +14,7 @@
 #include "options_parser.h"
 #include "time_measurements.cpp"
 
+#include "execution_context.hpp"
 #include "execution_mode.hpp"
 #include "pose_estimation.hpp"
 
@@ -23,10 +24,14 @@
 #endif
 
 // every operation is built once per variant (see bench/CMakeLists.txt):
-// <op>_serial and <op>_simd run our code in that execution mode, <op>_opencv runs the
-// OpenCV counterpart. BENCHMARK.md lists how the methods differ.
+// <op>_serial, <op>_simd and <op>_parallel run our code in that execution mode, <op>_opencv
+// runs the OpenCV counterpart. BENCHMARK.md lists how the methods differ. The parallel
+// variant creates its execution_context (the thread pool) before the timer starts, as the
+// pipeline does once per run.
 #if defined(BENCH_SIMD)
 constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::SerialSimd;
+#elif defined(BENCH_PARALLEL)
+constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::Parallel;
 #else
 constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::Serial;
 #endif

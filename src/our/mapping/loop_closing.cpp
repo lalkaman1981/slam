@@ -19,6 +19,8 @@ constexpr int kDistributionGrid = 4;
 constexpr std::size_t kGroupNeighbors = 10;
 constexpr double kGroupRetainRatio = 0.75;
 constexpr double kLoopReprojectionChi2 = 10.0;
+constexpr std::size_t candidate_grain = 1;  // one keyframe comparison or loop check per chunk
+constexpr std::size_t correction_grain = 64; // map points moved per chunk
 
 int covisibilityWeight(const Map &map, int a, int b) {
     const auto &weights = map.keyframes.at(a).covisibilityWeights;
@@ -83,8 +85,9 @@ void guidedLoopMatches(const Map &map, const Keyframe &current, const Keyframe &
 // kernels and native 6x6 solver. Neither map points nor keyframes are mutated
 // while evaluating a candidate.
 int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyframe &candidate,
-                            std::vector<int> &matches, Pose &T_current_candidate, ExecutionMode mode,
-                            double &meanReprojectionChi2) {
+                            std::vector<int> &matches, Pose &T_current_candidate,
+                            const execution_context &context, double &meanReprojectionChi2) {
+    const ExecutionMode mode = context.mode();
     meanReprojectionChi2 = std::numeric_limits<double>::infinity();
     BAProblem problem;
     problem.camera = map.camera;
@@ -120,7 +123,7 @@ int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyfr
     if (featureIndices.size() < 10) return 0;
     std::vector<ObservationResidual> residuals;
     auto evaluate = [&](bool jacobians) {
-        computeObservationResiduals(problem, residuals, jacobians, mode);
+        computeObservationResiduals(problem, residuals, jacobians, context);
         double cost = 0.0;
         for (std::size_t i = 0; i < residuals.size(); ++i) {
             if (!problem.observations[i].active) continue;
@@ -163,7 +166,7 @@ int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyfr
                 for (std::size_t c = 0; c < 6; ++c) damped(r, c) = H(r, c);
                 damped(r, r) += lambda * std::max(1.0, H(r, r));
             }
-            if (!solveCholesky(damped, rhs, increment, mode)) break;
+            if (!solveCholesky(damped, rhs, increment, context)) break;
             Vec6 delta;
             std::copy(increment.begin(), increment.end(), delta.data.begin());
             const Pose before = problem.poses[0];
@@ -213,16 +216,16 @@ int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyfr
 } // namespace
 
 int refineLoopTransform(const Map &map, int keyframeId, int candidateId, std::vector<int> &matchedLandmarkIds,
-                        Pose &T_current_candidate, ExecutionMode mode) {
+                        Pose &T_current_candidate, const execution_context &context) {
     const auto &current = map.keyframes.at(keyframeId);
     if (matchedLandmarkIds.size() != current.frame.keypoints.size())
         throw std::invalid_argument("loop matches must have one slot per current keypoint");
     double meanReprojectionChi2;
     return refineLoopTransformImpl(map, current, map.keyframes.at(candidateId), matchedLandmarkIds,
-                                   T_current_candidate, mode, meanReprojectionChi2);
+                                   T_current_candidate, context, meanReprojectionChi2);
 }
 
-std::vector<int> findLoopCandidates(Map &map, int keyframeId, ExecutionMode mode) {
+std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_context &context) {
     const MapConfig &cfg = map.config;
     if (keyframeId < map.lastLoopKeyframeId + cfg.keyframesBetweenLoops) return {};
     const Keyframe &kf = map.keyframes.at(keyframeId);
@@ -247,12 +250,12 @@ std::vector<int> findLoopCandidates(Map &map, int keyframeId, ExecutionMode mode
         if (!other.bad && connected.count(otherId) == 0 && otherId <= keyframeId - cfg.loopMinKeyframeGap)
             candidateIds.push_back(otherId);
     std::vector<double> candidateScores(candidateIds.size());
-    detail::runPartitions(candidateIds.size(), detail::workerCount(candidateIds.size(), mode, 1),
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
-                              for (std::size_t i = begin; i < end; ++i)
-                                  candidateScores[i] = scoreKeyframeSimilarity(
-                                      kf.frame, map.keyframes.at(candidateIds[i]).frame);
-                          });
+    context.parallel_for(candidateIds.size(), candidate_grain,
+                         [&map, &kf, &candidateIds, &candidateScores](std::size_t begin, std::size_t end) {
+                             for (std::size_t i = begin; i < end; ++i)
+                                 candidateScores[i] =
+                                     scoreKeyframeSimilarity(kf.frame, map.keyframes.at(candidateIds[i]).frame);
+                         });
     std::map<int, double> scores;
     for (std::size_t i = 0; i < candidateIds.size(); ++i)
         if (candidateScores[i] >= minScore) scores[candidateIds[i]] = candidateScores[i];
@@ -317,7 +320,8 @@ std::vector<int> findLoopCandidates(Map &map, int keyframeId, ExecutionMode mode
     return accepted;
 }
 
-LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId, ExecutionMode mode) {
+LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId, const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     LoopGeometry result;
     result.candidateKeyframeId = candidateId;
     const Keyframe &current = map.keyframes.at(keyframeId);
@@ -353,7 +357,7 @@ LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId
     guidedLoopMatches(map, current, candidate, result.geometry.T_current_candidate,
                       result.matchedLandmarkIds);
     result.inlierMatches = refineLoopTransformImpl(map, current, candidate, result.matchedLandmarkIds,
-                                                  result.geometry.T_current_candidate, mode,
+                                                  result.geometry.T_current_candidate, context,
                                                   result.meanReprojectionChi2);
     if (result.inlierMatches < map.config.loopMinInliers) return result;
     result.geometry.meanError = 0.0;
@@ -468,20 +472,31 @@ PoseGraph buildEssentialGraph(const Map &map, int currentId, int loopId,
 }
 
 void applyMapCorrection(Map &map, const std::map<int, Pose> &oldPoses, const std::map<int, Pose> &newPoses,
-                        int currentKeyframeId) {
-    for (auto &[id, lm] : map.landmarks) {
-        if (lm.bad) continue;
-        const int ref =
-            lm.correctedByKeyframeId == currentKeyframeId ? lm.correctedReferenceId : lm.referenceKeyframeId;
-        const auto oldIt = oldPoses.find(ref);
-        const auto newIt = newPoses.find(ref);
-        if (oldIt == oldPoses.end() || newIt == newPoses.end()) continue;
-        lm.position = transformPoint(inversePose(newIt->second), transformPoint(oldIt->second, lm.position));
-        updateNormalAndDepth(map, id);
-    }
+                        int currentKeyframeId, const execution_context &context) {
+    std::vector<int> ids;
+    ids.reserve(map.landmarks.size());
+    for (const auto &[id, lm] : map.landmarks)
+        if (!lm.bad) ids.push_back(id);
+    // A point reads the keyframe poses and writes only itself; the landmark table is not resized.
+    context.parallel_for(
+        ids.size(), correction_grain,
+        [&map, &ids, &oldPoses, &newPoses, currentKeyframeId](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                Landmark &lm = map.landmarks.at(ids[i]);
+                const int ref = lm.correctedByKeyframeId == currentKeyframeId ? lm.correctedReferenceId
+                                                                              : lm.referenceKeyframeId;
+                const auto oldIt = oldPoses.find(ref);
+                const auto newIt = newPoses.find(ref);
+                if (oldIt == oldPoses.end() || newIt == newPoses.end()) continue;
+                lm.position =
+                    transformPoint(inversePose(newIt->second), transformPoint(oldIt->second, lm.position));
+                updateNormalAndDepth(map, ids[i]);
+            }
+        });
 }
 
-LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geometry, ExecutionMode mode) {
+LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geometry,
+                              const execution_context &context) {
     LoopClosureResult result;
     result.detected = true;
     result.loopKeyframeId = geometry.candidateKeyframeId;
@@ -553,7 +568,7 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
     // Project the loop-side points into all corrected keyframes and fuse.
     for (const auto &[id, Tcorr] : corrected)
         result.fusedLandmarks += fuseLandmarksIntoKeyframe(map, id, geometry.loopLandmarkIds,
-                                                           map.config.loopFuseRadius, false, true);
+                                                           map.config.loopFuseRadius, false, true, context);
 
     // New covisibility links that attach both sides of the loop.
     std::map<int, std::set<int>> loopConnections;
@@ -570,7 +585,7 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
     std::map<int, Pose> oldPoses, newPoses;
     for (std::size_t i = 0; i < graph.keyframeIds.size(); ++i)
         oldPoses[graph.keyframeIds[i]] = graph.poses[i];
-    result.graph = optimizePoseGraph(graph, map.config.poseGraphIterations, mode);
+    result.graph = optimizePoseGraph(graph, map.config.poseGraphIterations, context);
     result.graphEdges = static_cast<int>(graph.edges.size());
     result.loopEdgesInGraph =
         static_cast<int>(std::count_if(graph.edges.begin(), graph.edges.end(),
@@ -579,7 +594,7 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
         newPoses[graph.keyframeIds[i]] = graph.poses[i];
         map.keyframes.at(graph.keyframeIds[i]).T_cw = graph.poses[i];
     }
-    applyMapCorrection(map, oldPoses, newPoses, keyframeId);
+    applyMapCorrection(map, oldPoses, newPoses, keyframeId, context);
 
     map.keyframes.at(keyframeId).loopEdgeIds.insert(loopId);
     map.keyframes.at(loopId).loopEdgeIds.insert(keyframeId);
@@ -588,22 +603,21 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
     return result;
 }
 
-LoopClosureResult runLoopClosing(Map &map, int keyframeId, ExecutionMode mode) {
+LoopClosureResult runLoopClosing(Map &map, int keyframeId, const execution_context &context) {
     LoopClosureResult result;
-    const std::vector<int> candidates = findLoopCandidates(map, keyframeId, mode);
+    const std::vector<int> candidates = findLoopCandidates(map, keyframeId, context);
     result.candidates = static_cast<int>(candidates.size());
     std::vector<LoopGeometry> geometries(candidates.size());
-    const auto workers = detail::workerCount(candidates.size(), mode, 1);
-    // Parallelize candidates or their residuals, avoiding nested worker groups.
-    const auto candidateMode = workers > 1 ? ExecutionMode::Serial : mode;
-    detail::runPartitions(candidates.size(), workers,
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
-                              for (std::size_t i = begin; i < end; ++i)
-                                  geometries[i] = computeLoopGeometry(map, keyframeId, candidates[i], candidateMode);
-                          });
+    // Each candidate is checked against the read-only map; the checks may split their own work
+    // on the same context, because parallel_for allows nesting.
+    context.parallel_for(candidates.size(), candidate_grain,
+                         [&map, &candidates, &geometries, &context, keyframeId](std::size_t begin, std::size_t end) {
+                             for (std::size_t i = begin; i < end; ++i)
+                                 geometries[i] = computeLoopGeometry(map, keyframeId, candidates[i], context);
+                         });
     for (const LoopGeometry &geometry : geometries) {
         if (!confirmLoopCandidate(map, keyframeId, geometry)) continue;
-        result = correctLoop(map, keyframeId, geometry, mode);
+        result = correctLoop(map, keyframeId, geometry, context);
         result.candidates = static_cast<int>(candidates.size());
         break;
     }

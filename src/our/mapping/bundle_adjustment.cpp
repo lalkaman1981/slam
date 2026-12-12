@@ -8,6 +8,8 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <span>
+#include <utility>
 
 namespace slam {
 
@@ -37,13 +39,78 @@ struct NormalEquations {
     std::vector<Vec6> gp;
     std::vector<Mat3> C; // point-point blocks
     std::vector<Vec3> gx;
-    std::vector<Mat63> B; // pose-point block per observation
-    std::vector<std::vector<std::size_t>> pointObservations;
+    std::vector<Mat63> B; // pose-point block per observation of a free pose
 };
 
-double evaluateCost(const BAProblem &problem, bool robust, ExecutionMode mode) {
+// Observation indices grouped by owner (a point or a pose) in one flat array, so building the
+// groups costs no allocation per owner.
+struct observation_groups_t {
+    std::vector<std::size_t> offsets; // group g is indices[offsets[g], offsets[g + 1])
+    std::vector<std::size_t> indices;
+
+    [[nodiscard]] std::span<const std::size_t> group(std::size_t g) const {
+        return std::span<const std::size_t>(indices).subspan(offsets[g], offsets[g + 1] - offsets[g]);
+    }
+};
+
+// Entries are (group, observation) in the order each group should keep (counting sort).
+observation_groups_t groupObservations(std::size_t groupCount,
+                                       const std::vector<std::pair<std::size_t, std::size_t>> &entries) {
+    observation_groups_t groups;
+    groups.offsets.assign(groupCount + 1, 0);
+    for (const auto &[group, k] : entries)
+        ++groups.offsets[group + 1];
+    for (std::size_t g = 0; g < groupCount; ++g)
+        groups.offsets[g + 1] += groups.offsets[g];
+    groups.indices.resize(entries.size());
+    std::vector<std::size_t> next(groups.offsets.begin(), groups.offsets.end() - 1);
+    for (const auto &[group, k] : entries)
+        groups.indices[next[group]++] = k;
+    return groups;
+}
+
+// Which active observations belong to which point and pose. It changes only when observations
+// are deactivated, so optimizeBAProblem builds it once per call, not once per iteration.
+struct observation_layout_t {
+    observation_groups_t byPoint;        // ascending observation index
+    observation_groups_t byPose;         // free poses only, ascending observation index
+    observation_groups_t byPoseAndPoint; // free poses only, ascending point, then observation
+};
+
+observation_layout_t makeObservationLayout(const BAProblem &problem) {
+    std::vector<std::pair<std::size_t, std::size_t>> pointEntries, poseEntries, posePointEntries;
+    pointEntries.reserve(problem.observations.size());
+    poseEntries.reserve(problem.observations.size());
+    for (std::size_t k = 0; k < problem.observations.size(); ++k) {
+        const BAObservation &obs = problem.observations[k];
+        if (!obs.active) continue;
+        pointEntries.emplace_back(obs.pointIndex, k);
+        if (!problem.fixedPose[obs.poseIndex]) poseEntries.emplace_back(obs.poseIndex, k);
+    }
+    observation_layout_t layout;
+    layout.byPoint = groupObservations(problem.points.size(), pointEntries);
+    layout.byPose = groupObservations(problem.poses.size(), poseEntries);
+    posePointEntries.reserve(poseEntries.size());
+    for (std::size_t j = 0; j < problem.points.size(); ++j)
+        for (std::size_t k : layout.byPoint.group(j))
+            if (!problem.fixedPose[problem.observations[k].poseIndex])
+                posePointEntries.emplace_back(problem.observations[k].poseIndex, k);
+    layout.byPoseAndPoint = groupObservations(problem.poses.size(), posePointEntries);
+    return layout;
+}
+
+// Items per parallel chunk (execution_context::parallel_for). Every item writes only its own
+// outputs and every sum keeps the serial order, so the grains change speed, never results. They
+// are sized so that a chunk costs more than handing it to a pool thread (measured on fr1/desk2).
+constexpr std::size_t jacobian_grain = 256;  // observations with Jacobians (even: SIMD pairs)
+constexpr std::size_t residual_grain = 1024; // observations without Jacobians (even: SIMD pairs)
+constexpr std::size_t point_grain = 128;
+constexpr std::size_t pose_grain = 1;
+constexpr std::size_t landmark_grain = 16;
+
+double evaluateCost(const BAProblem &problem, bool robust, const execution_context &context) {
     std::vector<ObservationResidual> residuals;
-    computeObservationResiduals(problem, residuals, false, mode);
+    computeObservationResiduals(problem, residuals, false, context);
     double cost = 0.0;
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         const BAObservation &obs = problem.observations[k];
@@ -52,67 +119,59 @@ double evaluateCost(const BAProblem &problem, bool robust, ExecutionMode mode) {
     return cost;
 }
 
-void buildNormalEquations(const BAProblem &problem, const std::vector<ObservationResidual> &residuals,
-                          bool robust, NormalEquations &ne, ExecutionMode mode) {
+double observationWeight(const BAProblem &problem, const BAObservation &obs, const ObservationResidual &r,
+                         bool robust) {
+    return obs.information * robustWeight(r.chi2, chi2Threshold(problem, obs), robust);
+}
+
+// Each pose sums its own blocks (A, gp, and B per observation) and each point its own (C, gx),
+// both in ascending observation order: the order of one serial pass over the observations. So
+// the sums are the same in every mode and for any thread count, with no per-thread buffers.
+void buildNormalEquations(const BAProblem &problem, const observation_layout_t &layout,
+                          const std::vector<ObservationResidual> &residuals, bool robust, NormalEquations &ne,
+                          const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     ne.A.assign(problem.poses.size(), Mat6{});
     ne.gp.assign(problem.poses.size(), Vec6{});
     ne.C.assign(problem.points.size(), Mat3{});
     ne.gx.assign(problem.points.size(), Vec3{});
-    ne.B.assign(problem.observations.size(), Mat63{});
-    ne.pointObservations.assign(problem.points.size(), {});
-    const std::size_t workers = detail::workerCount(problem.observations.size(), mode);
-    struct Accumulator {
-        std::vector<Mat6> A;
-        std::vector<Vec6> gp;
-        std::vector<Mat3> C;
-        std::vector<Vec3> gx;
-    };
-    std::vector<Accumulator> local(workers);
-    for (auto &acc : local) {
-        acc.A.resize(problem.poses.size());
-        acc.gp.resize(problem.poses.size());
-        acc.C.resize(problem.points.size());
-        acc.gx.resize(problem.points.size());
-    }
-    detail::runPartitions(
-        problem.observations.size(), workers, [&](std::size_t begin, std::size_t end, std::size_t worker) {
-            auto &acc = local[worker];
-            for (std::size_t k = begin; k < end; ++k) {
-                const BAObservation &obs = problem.observations[k];
-                if (!obs.active) continue;
-                const ObservationResidual &r = residuals[k];
-                const double w = obs.information * robustWeight(r.chi2, chi2Threshold(problem, obs), robust);
-                const auto JpT = r.jacobianPose.transpose();
-                const auto JxT = r.jacobianPoint.transpose();
-                if (!problem.fixedPose[obs.poseIndex]) {
-                    acc.A[obs.poseIndex] += w * detail::multiply(JpT, r.jacobianPose, mode);
-                    acc.gp[obs.poseIndex] += w * (JpT * r.error);
-                    ne.B[k] = w * detail::multiply(JpT, r.jacobianPoint, mode);
-                }
-                acc.C[obs.pointIndex] += w * detail::multiply(JxT, r.jacobianPoint, mode);
-                acc.gx[obs.pointIndex] += w * (JxT * r.error);
-            }
-        });
-    // Merge private normal equations in worker order; only B has disjoint direct writes.
-    for (const auto &acc : local) {
-        for (std::size_t i = 0; i < ne.A.size(); ++i) {
-            ne.A[i] += acc.A[i];
-            ne.gp[i] += acc.gp[i];
-        }
-        for (std::size_t i = 0; i < ne.C.size(); ++i) {
-            ne.C[i] += acc.C[i];
-            ne.gx[i] += acc.gx[i];
-        }
-    }
-    for (std::size_t k = 0; k < problem.observations.size(); ++k)
-        if (problem.observations[k].active)
-            ne.pointObservations[problem.observations[k].pointIndex].push_back(k);
+    ne.B.resize(problem.observations.size()); // every entry that is read is written below
+
+    context.parallel_for(problem.poses.size(), pose_grain,
+                         [&problem, &layout, &residuals, &ne, robust, mode](std::size_t begin, std::size_t end) {
+                             for (std::size_t i = begin; i < end; ++i) {
+                                 for (std::size_t k : layout.byPose.group(i)) {
+                                     const ObservationResidual &r = residuals[k];
+                                     const double w = observationWeight(problem, problem.observations[k], r, robust);
+                                     const auto JpT = r.jacobianPose.transpose();
+                                     ne.A[i] += w * detail::multiply(JpT, r.jacobianPose, mode);
+                                     ne.gp[i] += w * (JpT * r.error);
+                                     ne.B[k] = w * detail::multiply(JpT, r.jacobianPoint, mode);
+                                 }
+                             }
+                         });
+    context.parallel_for(problem.points.size(), point_grain,
+                         [&problem, &layout, &residuals, &ne, robust, mode](std::size_t begin, std::size_t end) {
+                             for (std::size_t j = begin; j < end; ++j) {
+                                 for (std::size_t k : layout.byPoint.group(j)) {
+                                     const ObservationResidual &r = residuals[k];
+                                     const double w = observationWeight(problem, problem.observations[k], r, robust);
+                                     const auto JxT = r.jacobianPoint.transpose();
+                                     ne.C[j] += w * detail::multiply(JxT, r.jacobianPoint, mode);
+                                     ne.gx[j] += w * (JxT * r.error);
+                                 }
+                             }
+                         });
 }
 
 // Solves the damped system with the points eliminated (Schur complement):
 // (A - B C^-1 B^T) dp = -gp + B C^-1 gx,  dx = C^-1 (-gx - B^T dp).
-bool solveSchur(const BAProblem &problem, const NormalEquations &ne, double lambda, std::vector<Vec6> &dp,
-                std::vector<Vec3> &dx, ExecutionMode mode) {
+// Each free pose owns its block row of S and adds its terms in point order, the order of the
+// serial loop over points, so the reduced system is the same in every mode. solveCholesky reads
+// only the lower triangle, so a row forms only the blocks left of the diagonal and the diagonal.
+bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, const NormalEquations &ne,
+                double lambda, std::vector<Vec6> &dp, std::vector<Vec3> &dx, const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     std::vector<int> freeIndex(problem.poses.size(), -1);
     std::size_t nFree = 0;
     for (std::size_t i = 0; i < problem.poses.size(); ++i)
@@ -131,27 +190,42 @@ bool solveSchur(const BAProblem &problem, const NormalEquations &ne, double lamb
     }
 
     std::vector<Mat3> Cinv(problem.points.size());
-    for (std::size_t j = 0; j < problem.points.size(); ++j) {
-        if (!invert3(ne.C[j] + damp3, Cinv[j])) return false;
-        std::vector<std::size_t> coupled;
-        for (std::size_t k : ne.pointObservations[j])
-            if (freeIndex[problem.observations[k].poseIndex] >= 0) coupled.push_back(k);
-        for (std::size_t a : coupled) {
-            const Mat63 BCinv = detail::multiply(ne.B[a], Cinv[j], mode);
-            const std::size_t oa = 6 * static_cast<std::size_t>(freeIndex[problem.observations[a].poseIndex]);
-            const Vec6 r = BCinv * ne.gx[j];
-            for (std::size_t q = 0; q < 6; ++q)
-                rhs[oa + q] += r[q];
-            for (std::size_t b : coupled) {
-                const std::size_t ob =
-                    6 * static_cast<std::size_t>(freeIndex[problem.observations[b].poseIndex]);
-                S.addBlock(oa, ob, -detail::multiply(BCinv, ne.B[b].transpose(), mode));
+    std::vector<unsigned char> invertible(problem.points.size(), 1U);
+    context.parallel_for(problem.points.size(), point_grain,
+                         [&ne, &Cinv, &invertible, &damp3](std::size_t begin, std::size_t end) {
+                             for (std::size_t j = begin; j < end; ++j)
+                                 invertible[j] = invert3(ne.C[j] + damp3, Cinv[j]) ? 1U : 0U;
+                         });
+    if (std::find(invertible.begin(), invertible.end(), 0U) != invertible.end()) return false;
+
+    // Rows are taken last pose first: later free poses own more blocks, so the long rows start
+    // early and the threads finish together. The order of rows does not change any sum.
+    const std::size_t poseCount = problem.poses.size();
+    context.parallel_for(
+        poseCount, pose_grain,
+        [&problem, &layout, &ne, &freeIndex, &Cinv, &S, &rhs, poseCount, mode](std::size_t begin, std::size_t end) {
+            for (std::size_t r = begin; r < end; ++r) {
+                const std::size_t i = poseCount - 1 - r;
+                if (freeIndex[i] < 0) continue;
+                const std::size_t oa = 6 * static_cast<std::size_t>(freeIndex[i]);
+                for (std::size_t a : layout.byPoseAndPoint.group(i)) {
+                    const std::size_t j = problem.observations[a].pointIndex;
+                    const Mat63 BCinv = detail::multiply(ne.B[a], Cinv[j], mode);
+                    const Vec6 r = BCinv * ne.gx[j];
+                    for (std::size_t q = 0; q < 6; ++q)
+                        rhs[oa + q] += r[q];
+                    for (std::size_t b : layout.byPoint.group(j)) {
+                        const int freeB = freeIndex[problem.observations[b].poseIndex];
+                        if (freeB < 0 || freeB > freeIndex[i]) continue;
+                        S.addBlock(oa, 6 * static_cast<std::size_t>(freeB),
+                                   -detail::multiply(BCinv, ne.B[b].transpose(), mode));
+                    }
+                }
             }
-        }
-    }
+        });
 
     std::vector<double> x;
-    if (nFree > 0 && !solveCholesky(S, rhs, x, mode)) return false;
+    if (nFree > 0 && !solveCholesky(S, rhs, x, context)) return false;
     dp.assign(problem.poses.size(), Vec6{});
     for (std::size_t i = 0; i < problem.poses.size(); ++i) {
         if (freeIndex[i] < 0) continue;
@@ -160,14 +234,17 @@ bool solveSchur(const BAProblem &problem, const NormalEquations &ne, double lamb
             dp[i][q] = x[o + q];
     }
     dx.assign(problem.points.size(), Vec3{});
-    for (std::size_t j = 0; j < problem.points.size(); ++j) {
-        Vec3 r = -ne.gx[j];
-        for (std::size_t k : ne.pointObservations[j]) {
-            const std::size_t pi = problem.observations[k].poseIndex;
-            if (freeIndex[pi] >= 0) r -= ne.B[k].transpose() * dp[pi];
-        }
-        dx[j] = Cinv[j] * r;
-    }
+    context.parallel_for(problem.points.size(), point_grain,
+                         [&problem, &layout, &ne, &freeIndex, &Cinv, &dp, &dx](std::size_t begin, std::size_t end) {
+                             for (std::size_t j = begin; j < end; ++j) {
+                                 Vec3 r = -ne.gx[j];
+                                 for (std::size_t k : layout.byPoint.group(j)) {
+                                     const std::size_t pi = problem.observations[k].poseIndex;
+                                     if (freeIndex[pi] >= 0) r -= ne.B[k].transpose() * dp[pi];
+                                 }
+                                 dx[j] = Cinv[j] * r;
+                             }
+                         });
     return true;
 }
 
@@ -278,10 +355,12 @@ void evaluateObservationPair(const Pose &poseA, const Pose &poseB, const Vec3 &p
 } // namespace
 
 void computeObservationResiduals(const BAProblem &problem, std::vector<ObservationResidual> &out,
-                                 bool withJacobians, ExecutionMode mode) {
+                                 bool withJacobians, const execution_context &context) {
     out.resize(problem.observations.size());
-    const auto workers = detail::workerCount(out.size(), mode);
-    detail::runPartitions(out.size(), workers, [&](std::size_t begin, std::size_t end, std::size_t) {
+    const ExecutionMode mode = context.mode();
+    // Both grains are even, so SerialSimd pairs never straddle two chunks.
+    context.parallel_for(out.size(), withJacobians ? jacobian_grain : residual_grain,
+                         [&problem, &out, withJacobians, mode](std::size_t begin, std::size_t end) {
         std::size_t k = begin;
         if (mode == ExecutionMode::SerialSimd) {
             for (; k + 1 < end; k += 2) {
@@ -300,16 +379,17 @@ void computeObservationResiduals(const BAProblem &problem, std::vector<Observati
     });
 }
 
-double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, ExecutionMode mode) {
+double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, const execution_context &context) {
     double lambda = -1.0;
     double nu = 2.0;
     std::vector<ObservationResidual> residuals;
     NormalEquations ne;
-    double cost = evaluateCost(problem, robust, mode);
+    const observation_layout_t layout = makeObservationLayout(problem); // active flags are fixed here
+    double cost = evaluateCost(problem, robust, context);
 
     for (int it = 0; it < iterations; ++it) {
-        computeObservationResiduals(problem, residuals, true, mode);
-        buildNormalEquations(problem, residuals, robust, ne, mode);
+        computeObservationResiduals(problem, residuals, true, context);
+        buildNormalEquations(problem, layout, residuals, robust, ne, context);
         if (lambda < 0.0) {
             double maxDiag = 0.0;
             for (const Mat6 &a : ne.A)
@@ -326,38 +406,41 @@ double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, Execut
         for (int attempt = 0; attempt < kMaxLambdaTries && !accepted; ++attempt) {
             std::vector<Vec6> dp;
             std::vector<Vec3> dx;
-            if (!solveSchur(problem, ne, lambda, dp, dx, mode)) {
+            if (!solveSchur(problem, layout, ne, lambda, dp, dx, context)) {
                 lambda *= nu;
                 nu *= 2.0;
                 continue;
             }
-            BAProblem candidate = problem;
+            // The step is tried in place: only poses and points change, so only they are kept
+            // for a rejected step (copying the whole problem would also copy the observations).
+            std::vector<Pose> previousPoses = problem.poses;
+            std::vector<Vec3> previousPoints = problem.points;
             double predicted = 0.0;
             maxStep = 0.0;
             for (std::size_t i = 0; i < problem.poses.size(); ++i) {
                 if (problem.fixedPose[i]) continue;
-                candidate.poses[i] = applyLeftIncrement(problem.poses[i], dp[i]);
+                problem.poses[i] = applyLeftIncrement(previousPoses[i], dp[i]);
                 predicted += dot(dp[i], lambda * dp[i] - ne.gp[i]);
                 for (std::size_t q = 0; q < 6; ++q)
                     maxStep = std::max(maxStep, std::abs(dp[i][q]));
             }
             for (std::size_t j = 0; j < problem.points.size(); ++j) {
-                candidate.points[j] = problem.points[j] + dx[j];
+                problem.points[j] = previousPoints[j] + dx[j];
                 predicted += dot(dx[j], lambda * dx[j] - ne.gx[j]);
                 for (std::size_t q = 0; q < 3; ++q)
                     maxStep = std::max(maxStep, std::abs(dx[j][q]));
             }
-            const double newCost = evaluateCost(candidate, robust, mode);
+            const double newCost = evaluateCost(problem, robust, context);
             const double rho = predicted > 0.0 ? (cost - newCost) / predicted : -1.0;
             if (std::isfinite(newCost) && rho > 0.0) {
-                problem.poses = std::move(candidate.poses);
-                problem.points = std::move(candidate.points);
                 cost = newCost;
                 const double t = 2.0 * rho - 1.0;
                 lambda *= std::max(1.0 / 3.0, 1.0 - t * t * t);
                 nu = 2.0;
                 accepted = true;
             } else {
+                problem.poses = std::move(previousPoses);
+                problem.points = std::move(previousPoints);
                 lambda *= nu;
                 nu *= 2.0;
             }
@@ -429,7 +512,7 @@ BAProblem buildLocalBAProblem(const Map &map, int keyframeId) {
     return problem;
 }
 
-BAResult localBundleAdjustment(Map &map, int keyframeId, ExecutionMode mode) {
+BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context &context) {
     BAResult result;
     BAProblem problem = buildLocalBAProblem(map, keyframeId);
     for (bool fixed : problem.fixedPose) {
@@ -442,23 +525,23 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, ExecutionMode mode) {
     result.observations = static_cast<int>(problem.observations.size());
     if (problem.observations.empty()) return result;
 
-    result.initialCost = evaluateCost(problem, true, mode);
-    optimizeBAProblem(problem, map.config.baFirstIterations, true, mode);
+    result.initialCost = evaluateCost(problem, true, context);
+    optimizeBAProblem(problem, map.config.baFirstIterations, true, context);
 
     // ORB-SLAM 2015 removes first-pass outlier edges permanently, then runs ten more
     // iterations with the Huber kernels still attached.
     std::vector<ObservationResidual> residuals;
-    computeObservationResiduals(problem, residuals, false, mode);
+    computeObservationResiduals(problem, residuals, false, context);
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         BAObservation &obs = problem.observations[k];
         if (!std::isfinite(residuals[k].chi2) || residuals[k].chi2 > chi2Threshold(problem, obs) ||
             !residuals[k].inFront)
             obs.active = false;
     }
-    result.finalCost = optimizeBAProblem(problem, map.config.baSecondIterations, true, mode);
+    result.finalCost = optimizeBAProblem(problem, map.config.baSecondIterations, true, context);
 
     // ...and at the end.
-    computeObservationResiduals(problem, residuals, false, mode);
+    computeObservationResiduals(problem, residuals, false, context);
     std::vector<std::pair<int, int>> outliers;
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         const BAObservation &obs = problem.observations[k];
@@ -474,12 +557,15 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, ExecutionMode mode) {
 
     for (std::size_t i = 0; i < problem.poses.size(); ++i)
         if (!problem.fixedPose[i]) map.keyframes.at(problem.keyframeIds[i]).T_cw = problem.poses[i];
-    for (std::size_t j = 0; j < problem.points.size(); ++j) {
-        const int id = problem.landmarkIds[j];
-        if (map.landmarks.at(id).bad) continue;
-        map.landmarks.at(id).position = problem.points[j];
-        updateNormalAndDepth(map, id);
-    }
+    // Each point writes only its own landmark and reads the keyframe poses set above.
+    context.parallel_for(problem.points.size(), point_grain, [&map, &problem](std::size_t begin, std::size_t end) {
+        for (std::size_t j = begin; j < end; ++j) {
+            const int id = problem.landmarkIds[j];
+            if (map.landmarks.at(id).bad) continue;
+            map.landmarks.at(id).position = problem.points[j];
+            updateNormalAndDepth(map, id);
+        }
+    });
     return result;
 }
 
@@ -560,7 +646,7 @@ LandmarkRefinement refineLandmark(const Map &map, int landmarkId, ExecutionMode 
     return result;
 }
 
-int refineLandmarks(Map &map, const LocalMap &localMap, ExecutionMode mode) {
+int refineLandmarks(Map &map, const LocalMap &localMap, const execution_context &context) {
     std::vector<int> ids;
     std::set<int> seen;
     for (int slot : localMap.landmarkIds) {
@@ -568,11 +654,11 @@ int refineLandmarks(Map &map, const LocalMap &localMap, ExecutionMode mode) {
         if (id >= 0 && seen.insert(id).second) ids.push_back(id);
     }
     std::vector<LandmarkRefinement> results(ids.size());
-    detail::runPartitions(ids.size(), detail::workerCount(ids.size(), mode, 16),
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
-                              for (std::size_t i = begin; i < end; ++i)
-                                  results[i] = refineLandmark(map, ids[i], mode);
-                          });
+    const ExecutionMode mode = context.mode();
+    context.parallel_for(ids.size(), landmark_grain, [&map, &ids, &results, mode](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i)
+            results[i] = refineLandmark(map, ids[i], mode);
+    });
     // Shared map is written only after all points are computed.
     int improved = 0;
     for (const LandmarkRefinement &r : results) {

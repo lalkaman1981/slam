@@ -12,9 +12,17 @@ get_filename_component(SLAM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(Threads REQUIRED)
 option(SLAM_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(SLAM_TSAN "Enable ThreadSanitizer (cannot be combined with SLAM_SANITIZERS)" OFF)
+if(SLAM_SANITIZERS AND SLAM_TSAN)
+    message(FATAL_ERROR "SLAM_SANITIZERS and SLAM_TSAN need separate build directories")
+endif()
 if(SLAM_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
+endif()
+if(SLAM_TSAN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
 endif()
 # serial_simd backend. "auto" uses NEON or SSE2 intrinsics when available and portable
 # GCC/Clang vector extensions elsewhere; the other values force a backend for testing.
@@ -37,6 +45,8 @@ target_link_libraries(slam_frontend PUBLIC ${OpenCV_LIBS})
 
 set(MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)
 add_library(slam_mapping
+    ${MAPPING_DIR}/thread_pool.cpp
+    ${MAPPING_DIR}/execution_context.cpp
     ${MAPPING_DIR}/linalg.cpp
     ${MAPPING_DIR}/se3.cpp
     ${MAPPING_DIR}/integration_adapters.cpp
@@ -48,6 +58,9 @@ add_library(slam_mapping
     ${MAPPING_DIR}/map_pipeline.cpp)
 target_include_directories(slam_mapping PUBLIC ${MAPPING_DIR})
 target_link_libraries(slam_mapping PUBLIC slam_frontend Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(slam_mapping PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 add_library(slam_pipeline ${SLAM_ROOT}/src/our/rgbd_pipeline.cpp)
 target_link_libraries(slam_pipeline PUBLIC slam_mapping)
@@ -64,7 +77,7 @@ add_subdirectory(${SLAM_ROOT}/bench ${CMAKE_BINARY_DIR}/pipeline_bench)
 include(CTest)
 if(BUILD_TESTING)
     foreach(test IN ITEMS pose_estimation_tests mapping_adapter_tests mapping_modes_tests slam_pipeline_tests
-                          paper_map_tests paper_loop_tests)
+                          paper_map_tests paper_loop_tests thread_pool_tests)
         add_executable(slam_${test} ${SLAM_ROOT}/tests/${test}.cpp)
         target_link_libraries(slam_${test} PRIVATE slam_pipeline)
         add_test(NAME ${test} COMMAND slam_${test})

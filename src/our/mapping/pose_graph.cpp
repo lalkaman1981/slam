@@ -14,6 +14,7 @@ namespace {
 
 constexpr double kNumericStep = 1e-6;
 constexpr int kMaxLambdaTries = 10;
+constexpr std::size_t edge_grain = 4; // edges per parallel chunk
 
 void addEdge(PoseGraph &graph, int a, int b, const Pose &relativePose, GraphEdgeType type) {
     GraphEdge edge;
@@ -81,7 +82,8 @@ EdgeLinearization linearizeEdge(const GraphEdge &edge, const std::vector<Pose> &
     return lin;
 }
 
-GraphSystem linearizePoseGraph(const PoseGraph &graph, ExecutionMode mode) {
+GraphSystem linearizePoseGraph(const PoseGraph &graph, const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     GraphSystem system;
     system.variableOfNode.assign(graph.poses.size(), -1);
     std::size_t nVars = 0;
@@ -95,10 +97,11 @@ GraphSystem linearizePoseGraph(const PoseGraph &graph, ExecutionMode mode) {
         Vec6 gi{}, gj{};
         double chi2 = 0.0;
     };
-    // Edge blocks are private to each worker. The dense graph is assembled only after joining.
+    // Each edge writes only its own contribution. The dense system is assembled afterwards in
+    // edge order, so every mode and thread count gives the same sums.
     std::vector<Contribution> contributions(graph.edges.size());
-    detail::runPartitions(graph.edges.size(), detail::workerCount(graph.edges.size(), mode, 4),
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
+    context.parallel_for(graph.edges.size(), edge_grain,
+                          [&graph, &contributions, mode](std::size_t begin, std::size_t end) {
                               for (std::size_t e = begin; e < end; ++e) {
                                   const auto &edge = graph.edges[e];
                                   const auto lin = linearizeEdge(edge, graph.poses);
@@ -143,14 +146,14 @@ GraphSystem linearizePoseGraph(const PoseGraph &graph, ExecutionMode mode) {
 }
 
 bool solveGraphIncrement(const GraphSystem &system, double lambda, std::vector<double> &delta,
-                         ExecutionMode mode) {
+                         const execution_context &context) {
     DenseMatrix damped = system.H;
     std::vector<double> rhs(system.b.size());
     for (std::size_t i = 0; i < rhs.size(); ++i) {
         damped(i, i) += lambda;
         rhs[i] = -system.b[i];
     }
-    return solveCholesky(damped, rhs, delta, mode);
+    return solveCholesky(damped, rhs, delta, context);
 }
 
 double poseGraphChi2(const PoseGraph &graph) {
@@ -160,7 +163,7 @@ double poseGraphChi2(const PoseGraph &graph) {
     return chi2;
 }
 
-PoseGraphResult optimizePoseGraph(PoseGraph &graph, int iterations, ExecutionMode mode) {
+PoseGraphResult optimizePoseGraph(PoseGraph &graph, int iterations, const execution_context &context) {
     PoseGraphResult result;
     result.initialChi2 = poseGraphChi2(graph);
     double cost = result.initialChi2;
@@ -168,7 +171,7 @@ PoseGraphResult optimizePoseGraph(PoseGraph &graph, int iterations, ExecutionMod
     double nu = 2.0;
 
     for (int it = 0; it < iterations; ++it) {
-        const GraphSystem system = linearizePoseGraph(graph, mode);
+        const GraphSystem system = linearizePoseGraph(graph, context);
         if (system.b.empty()) break;
         if (lambda < 0.0) {
             double maxDiag = 0.0;
@@ -180,7 +183,7 @@ PoseGraphResult optimizePoseGraph(PoseGraph &graph, int iterations, ExecutionMod
         double maxStep = 0.0;
         for (int attempt = 0; attempt < kMaxLambdaTries && !accepted; ++attempt) {
             std::vector<double> delta;
-            if (!solveGraphIncrement(system, lambda, delta, mode)) {
+            if (!solveGraphIncrement(system, lambda, delta, context)) {
                 lambda *= nu;
                 nu *= 2.0;
                 continue;

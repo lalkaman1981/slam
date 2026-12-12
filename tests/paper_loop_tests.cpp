@@ -73,7 +73,7 @@ double poseError(const slam::Pose &a, const slam::Pose &b) {
     return slam::norm(slam::logSE3(slam::composePose(a, slam::inversePose(b))));
 }
 
-slam::Pose checkRefinement(const LoopFixture &fixture, slam::ExecutionMode mode) {
+slam::Pose checkRefinement(const LoopFixture &fixture, const slam::execution_context &context) {
     auto matches = fixture.map.keyframes.at(fixture.candidate).landmarkIds;
     for (std::size_t i = 0; i < 16; ++i) matches[i] = matches[i + 23];
     slam::Vec6 perturbation;
@@ -83,7 +83,7 @@ slam::Pose checkRefinement(const LoopFixture &fixture, slam::ExecutionMode mode)
     perturbation[4] = -0.02;
     auto estimate = slam::composePose(slam::expSE3(perturbation), fixture.truth);
     const int inliers =
-        slam::refineLoopTransform(fixture.map, fixture.current, fixture.candidate, matches, estimate, mode);
+        slam::refineLoopTransform(fixture.map, fixture.current, fixture.candidate, matches, estimate, context);
     check(inliers == 64, "bidirectional refinement did not reject the false correspondences");
     check(std::all_of(matches.begin(), matches.begin() + 16, [](int id) { return id == -1; }),
           "outlier correspondence remained attached to the loop");
@@ -91,17 +91,17 @@ slam::Pose checkRefinement(const LoopFixture &fixture, slam::ExecutionMode mode)
     return estimate;
 }
 
-void checkMapGeometry(const LoopFixture &fixture, slam::ExecutionMode mode) {
-    const auto geometry = slam::computeLoopGeometry(fixture.map, fixture.current, fixture.candidate, mode);
+slam::Map checkMapGeometry(const LoopFixture &fixture, const slam::execution_context &context) {
+    const auto geometry = slam::computeLoopGeometry(fixture.map, fixture.current, fixture.candidate, context);
     check(geometry.success && slam::confirmLoopCandidate(fixture.map, fixture.current, geometry),
           "map-point loop geometry still depends on image depth");
     check(geometry.inlierMatches == 80, "loop geometry lost exact map correspondences");
     check(poseError(geometry.geometry.T_current_candidate, fixture.truth) < 1e-5,
           "map-point loop geometry has wrong pose convention");
     auto corrected = fixture.map;
-    const auto result = slam::correctLoop(corrected, fixture.current, geometry, mode);
+    const auto result = slam::correctLoop(corrected, fixture.current, geometry, context);
     check(result.closed && result.fusedLandmarks >= 80, "nonidentity loop did not fuse its duplicate points");
-    std::cout << "loop mode=" << static_cast<int>(mode)
+    std::cout << "loop mode=" << static_cast<int>(context.mode()) << " threads=" << context.thread_count()
               << " pose error " << poseError(fixture.map.keyframes.at(fixture.current).T_cw, fixture.truth)
               << " -> " << poseError(corrected.keyframes.at(fixture.current).T_cw, fixture.truth)
               << ", graph chi2 " << result.graph.initialChi2 << " -> " << result.graph.finalChi2
@@ -121,6 +121,22 @@ void checkMapGeometry(const LoopFixture &fixture, slam::ExecutionMode mode) {
     check(std::count_if(corrected.landmarks.begin(), corrected.landmarks.end(),
                        [](const auto &entry) { return !entry.second.bad; }) == 80,
           "loop correction left duplicate map points");
+    return corrected;
+}
+
+// Parallel loop closing must reproduce the serial result bit for bit.
+bool samePose(const slam::Pose &a, const slam::Pose &b) { return a.R.data == b.R.data && a.t.data == b.t.data; }
+bool sameMap(const slam::Map &a, const slam::Map &b) {
+    if (a.landmarks.size() != b.landmarks.size() || a.keyframes.size() != b.keyframes.size()) return false;
+    for (const auto &[id, lm] : a.landmarks) {
+        const auto &other = b.landmarks.at(id);
+        if (lm.bad != other.bad || lm.position.data != other.position.data || lm.observations != other.observations)
+            return false;
+    }
+    for (const auto &[id, kf] : a.keyframes)
+        if (!samePose(kf.T_cw, b.keyframes.at(id).T_cw) || kf.landmarkIds != b.keyframes.at(id).landmarkIds)
+            return false;
+    return true;
 }
 
 void checkReprojectionAcceptance(const LoopFixture &fixture) {
@@ -131,8 +147,8 @@ void checkReprojectionAcceptance(const LoopFixture &fixture) {
         const auto cameraPoint = 1.08 * slam::transformPoint(current.T_cw, point);
         point = slam::transformPoint(slam::inversePose(current.T_cw), cameraPoint);
     }
-    const auto geometry = slam::computeLoopGeometry(uncertainDepth, fixture.current, fixture.candidate,
-                                                    slam::ExecutionMode::Serial);
+    const slam::execution_context serial(slam::ExecutionMode::Serial);
+    const auto geometry = slam::computeLoopGeometry(uncertainDepth, fixture.current, fixture.candidate, serial);
     check(geometry.geometry.meanError > 0.05,
           "depth-uncertainty fixture does not exercise the former metric-error gate");
     check(slam::confirmLoopCandidate(uncertainDepth, fixture.current, geometry),
@@ -144,8 +160,7 @@ void checkReprojectionAcceptance(const LoopFixture &fixture) {
     auto inconsistentImage = fixture.map;
     for (auto &keypoint : inconsistentImage.keyframes.at(fixture.current).frame.keypoints)
         keypoint.u += 50.0f;
-    const auto rejected = slam::computeLoopGeometry(inconsistentImage, fixture.current, fixture.candidate,
-                                                   slam::ExecutionMode::Serial);
+    const auto rejected = slam::computeLoopGeometry(inconsistentImage, fixture.current, fixture.candidate, serial);
     check(!slam::confirmLoopCandidate(inconsistentImage, fixture.current, rejected),
           "inconsistent image correspondences passed loop verification");
 }
@@ -173,15 +188,20 @@ void checkGraphConstraint(const LoopFixture &fixture) {
 int main() {
     try {
         const LoopFixture fixture;
-        slam::Pose serial;
-        for (const auto mode :
-             {slam::ExecutionMode::Serial, slam::ExecutionMode::SerialSimd, slam::ExecutionMode::Parallel}) {
-            const auto result = checkRefinement(fixture, mode);
-            if (mode == slam::ExecutionMode::Serial)
-                serial = result;
-            else
-                check(poseError(result, serial) < 1e-9, "loop refinement differs between modes");
-            checkMapGeometry(fixture, mode);
+        const slam::execution_context serialContext(slam::ExecutionMode::Serial);
+        const slam::Pose serial = checkRefinement(fixture, serialContext);
+        const slam::Map serialMap = checkMapGeometry(fixture, serialContext);
+        {
+            const slam::execution_context simd(slam::ExecutionMode::SerialSimd);
+            check(poseError(checkRefinement(fixture, simd), serial) < 1e-9, "loop refinement differs between modes");
+            checkMapGeometry(fixture, simd);
+        }
+        for (const std::size_t threads : {1U, 2U, 3U, 8U}) {
+            const slam::execution_context parallel(slam::ExecutionMode::Parallel, threads);
+            check(samePose(checkRefinement(fixture, parallel), serial),
+                  "parallel loop refinement differs from serial");
+            check(sameMap(checkMapGeometry(fixture, parallel), serialMap),
+                  "parallel loop correction differs from serial");
         }
         checkGraphConstraint(fixture);
         checkReprojectionAcceptance(fixture);
