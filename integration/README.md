@@ -12,7 +12,9 @@ adapted as `examples/mapping_sequence.cpp`.
 
 ## Build and test
 
-Requires C++23, CMake 3.20+, threads, and OpenCV 4 with `core`, `imgproc`, `imgcodecs`.
+Requires CMake 3.25+, threads, OpenCV 4 with `core`, `imgproc`, `imgcodecs`, and a compiler with
+C++26 support for person 3's code (Apple clang 21 was used). Persons 1 and 2 are built as C++23;
+see [C++26 in person 3's code](#c26-in-person-3s-code).
 Boost is unnecessary for this executable. OpenCV supplies image operations and the
 upstream matrix containers; mapping uses its own Schur-complement bundle adjustment
 and Cholesky pose-graph solver. There is no Ceres/g2o/ready-made BA or graph optimizer.
@@ -58,13 +60,14 @@ cmake --build build/integration-tsan -j 8
 ctest --test-dir build/integration-tsan --output-on-failure
 ```
 
-OpenCV itself is not instrumented. On December 3, 2026 all seven test suites and the full
-360-frame `slam_mapping_sequence --mode parallel --threads 8` run (with its loop closure)
-finished under ThreadSanitizer with no reports.
+OpenCV itself is not instrumented. On December 3, 2026 the full 360-frame
+`slam_mapping_sequence --mode parallel --threads 8` run (with its loop closure) finished under
+ThreadSanitizer with no reports. On December 12, 2026 all eight test suites of the C++26 build
+passed under ThreadSanitizer and under AddressSanitizer/UndefinedBehaviorSanitizer.
 
 The test suites cover the current upstream pose implementation, conversion conventions,
 finite-difference BA Jacobians, SIMD parity and convergence, exact parallel parity for
-1, 2, 3 and 8 threads, the thread pool, real image extraction
+1, 2, 3 and 8 threads, the thread pool, compile-time checks (`compile_time_tests`), real image extraction
 through tracking and mapping, default settings, lost tracking and relocalization,
 loop candidate consistency and correction, landmark fusion/culling, and exports.
 The remote's old `pose_estimation_core_tests.cpp` references headers absent from that
@@ -200,6 +203,42 @@ build/integration/slam_mapping_bench --solver
 simulated tracking, so use `slam_rgbd` to exercise actual extraction and pose estimation.
 `slam_mapping_bench` measures single kernels; the table above has whole-run mapping times. Use the same input,
 configuration, compiler and machine when comparing modes.
+
+## C++26 in person 3's code
+
+`slam_mapping` and everything built on it compile as C++26 (`cxx_std_26`, `-std=c++26` on Apple
+clang 21). `slam_frontend` and person 2's test stay C++23, and teammates' files are unchanged.
+
+| Feature | Standard | Where | Purpose |
+| --- | --- | --- | --- |
+| `consteval` table builder, `constexpr std::array` | C++20 | `map.hpp`: `make_pyramid_tables`, `pyramid` | The scale, sigma² and 1/sigma² tables are computed by the compiler with the loop `createMap` used to run, so the values are unchanged. `static_assert(pyramid_scale == PYRAMID_SCALE)` in `integration_adapters.cpp` replaces the run-time pyramid check. |
+| `static_assert` on former comments | C++11, HIC 7.1.10 | BA grains, Cholesky block size, descriptor size, cache line | A wrong constant stops the build. |
+| `constexpr` matrices and SE(3) helpers | C++20 | `Matrix`, `dot`, `cross`, `skew`, `invert3`, `DenseMatrix`, `transformPoint`, quaternions | `tests/compile_time_tests.cpp` checks them with `static_assert`. A read outside a matrix in such a check is a compile error. |
+| `if consteval` | C++23 | `constant_math.hpp`, `detail::innerProduct` | The compiler takes a plain arithmetic path; the run time keeps `std::sqrt` and the NEON/SSE2 code. With it, the whole blocked Cholesky (`cholesky.hpp`) runs inside `static_assert` on exact systems. |
+| Structured binding packs | C++26 | `dot` | `auto &[... x] = a.data; return (0.0 + ... + (x * y));`. The products are expanded at compile time, in the loop's order. |
+| `std::mdspan`, multidimensional `operator[]` | C++23 | `DenseMatrix` (`layout_right` mapping, `view()`), `cholesky.hpp` | Indexing goes through the standard mapping in place of hand-written `r * n + c`. |
+| `std::expected` | C++23 | `solveCholesky`, `invert3` | A failed solve reports the reason and the column or row (`solve_error_t`); the tests check both. |
+| Concepts | C++20 | `range_function` (`parallel_for`), `row_runner` (Cholesky), `Matrix::identity() requires (R == C)` | A wrong callable or matrix shape gives a short error at the call. |
+| `= delete("reason")`, `_` | C++26 | `thread_pool.hpp`, `execution_context.hpp` | The reason appears in the compile error; lock guards are named `_`. |
+
+All of these leave run-time results unchanged: the tests compare the folded `dot`, the
+pyramid tables and the run-time `square_root` with the former code bit for bit. TUM
+fr1/desk2 and the synthetic sequence write byte-identical `trajectory.txt`,
+`keyframe_trajectory.txt` and `map.ply` to commit `ab55100` in serial, serial_simd and
+parallel modes. Mapping time is within 1% of `ab55100` on both sequences (December 12,
+2026, 3 interleaved runs per mode).
+
+Not used, and why:
+
+- **Contracts, reflection and `template for`:** Apple clang 21 does not implement them. GCC 16.1 does, with `-fcontracts` and `-freflection`. A macro wrapper would break HIC 16.1.1, so they are not in the code. With GCC 16 these checks would become contracts:
+  - `parallel_for`: `pre(grain > 0)`
+  - `detail::innerProduct`: `pre(a.size() == b.size())`, now an `assert`
+  - `Matrix::operator()` and `DenseMatrix::operator()`: `pre(r < rows && c < cols)`
+  - `thread_pool::submit`: `pre(!done_m)`
+  - `quaternionToRotation`: `post(R: orthonormal)`, with the observe semantic
+- **Not in libc++ 21:** `std::simd`, `<linalg>`, `submdspan`, `inplace_vector` and `std::execution`.
+- **Modules:** the Command Line Tools have no `clang-scan-deps`, which CMake needs for them.
+- **Optimizer hints** (`[[likely]]`, `[[assume]]`, `[[indeterminate]]`) and compile-time `ExecutionMode` dispatch: waiting for benchmark runs. Each is kept only if it measurably helps.
 
 ## Paper scope and limits
 

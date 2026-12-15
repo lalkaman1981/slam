@@ -12,8 +12,7 @@ int hammingDistance(const Descriptor &a, const Descriptor &b) {
 }
 
 std::vector<Match> matchFrames(const Frame &a, const Frame &b, ExecutionMode /*mode*/) {
-    // Upstream modules currently expose their serial implementation. Mapping mode
-    // controls mapping kernels; it does not claim to vectorize the teammates' code.
+    // Person 1's matcher is serial in every mode; the mode selects only mapping kernels.
     const auto matches = ::match_frames(toTrackingFeatures(a), toTrackingFeatures(b));
     std::vector<Match> result;
     result.reserve(matches.size());
@@ -79,9 +78,7 @@ LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candida
             continue;
         const Keypoint &currentPoint = current.keypoints[query];
         const Keypoint &candidatePoint = candidate.keypoints[train];
-        // Mapping matches are current -> candidate. RANSAC maps candidate -> current.
-        // Keep per-feature depths instead of rasterizing a synthetic depth image:
-        // distinct features can round onto the same pixel.
+        // Matches go current -> candidate, RANSAC candidate -> current; per-feature depths avoid overlaps.
         pairs.push_back({::backProject({candidatePoint.u, candidatePoint.v}, candidateDepth, K),
                          ::backProject({currentPoint.u, currentPoint.v}, currentDepth, K), train, query});
         originalIndices.push_back(i);

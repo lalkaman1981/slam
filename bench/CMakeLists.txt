@@ -14,12 +14,18 @@ endif ()
 
 set(BENCH_OPTIMIZATION -O2)
 
-# persons 1, 2 and 3 compiled again at -O2; the sources are used as they are
-set(BENCH_MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)
-add_library(bench_slam STATIC
+# persons 1, 2 and 3 compiled again at -O2; the sources are used as they are. Persons 1 and 2
+# stay C++23; person 3 (mapping) and the benchmark binaries use C++26.
+add_library(bench_frontend STATIC
         ${SLAM_ROOT}/src/our/feature_extractor.cpp
         ${SLAM_ROOT}/src/our/processor.cpp
-        ${SLAM_ROOT}/src/our/pose_estimation.cpp
+        ${SLAM_ROOT}/src/our/pose_estimation.cpp)
+target_include_directories(bench_frontend PUBLIC ${SLAM_ROOT}/src/our ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(bench_frontend PUBLIC ${OpenCV_LIBS})
+target_compile_options(bench_frontend PRIVATE ${BENCH_OPTIMIZATION})
+
+set(BENCH_MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)
+add_library(bench_slam STATIC
         ${BENCH_MAPPING_DIR}/thread_pool.cpp
         ${BENCH_MAPPING_DIR}/execution_context.cpp
         ${BENCH_MAPPING_DIR}/linalg.cpp
@@ -31,9 +37,10 @@ add_library(bench_slam STATIC
         ${BENCH_MAPPING_DIR}/pose_graph.cpp
         ${BENCH_MAPPING_DIR}/loop_closing.cpp
         ${BENCH_MAPPING_DIR}/map_pipeline.cpp)
-target_include_directories(bench_slam PUBLIC ${SLAM_ROOT}/src/our ${BENCH_MAPPING_DIR} ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(bench_slam PUBLIC ${OpenCV_LIBS} Threads::Threads)
+target_include_directories(bench_slam PUBLIC ${BENCH_MAPPING_DIR})
+target_link_libraries(bench_slam PUBLIC bench_frontend Threads::Threads)
 target_compile_options(bench_slam PRIVATE ${BENCH_OPTIMIZATION})
+target_compile_features(bench_slam PUBLIC cxx_std_26)
 
 # operation -> variants
 set(BENCH_OPERATIONS features pose mapping pipeline)

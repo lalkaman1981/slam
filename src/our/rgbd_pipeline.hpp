@@ -13,18 +13,15 @@ namespace slam {
 
 struct PipelineConfig {
     CameraIntrinsics camera;
-    // The upstream grid filter often returns far fewer than maxFeatures. Use
-    // thresholds suitable for that extractor; the mapping-only demo retains its
-    // original dense synthetic defaults.
+    // Thresholds for the upstream grid filter, which often returns far fewer than maxFeatures points.
     MapConfig mapping = [] {
         MapConfig config;
         config.minInitialPoints = 60;
         config.minTrackedPoints = 15;
         return config;
     }();
-    ExecutionMode mode = ExecutionMode::Serial;
-    // Threads for ExecutionMode::Parallel, counting the calling thread. 0 means
-    // default_thread_count(); the other modes accept only 0 or 1.
+    ExecutionMode mode = ExecutionMode::Serial; // picks the mapping implementation; upstream stays serial
+    // Parallel-mode threads including the caller; 0 means default_thread_count(), other modes accept 0 or 1.
     std::size_t threads = 0;
     int maxFeatures = 1000;
     size_t relocalizationCandidates = 5;
@@ -44,10 +41,7 @@ struct PipelineResult {
     double mappingSeconds = 0.0;
 };
 
-// RGB-D images are registered to the calibrated pinhole camera; depth is CV_16UC1,
-// 5000 units/metre, as consumed by person 2. Input frames must have increasing times.
-// The mode selects person 3's implementation. Upstream modules remain serial. For Parallel the
-// pipeline starts its threads once, in the constructor, and reuses them for every frame.
+// Takes registered RGB-D frames (depth CV_16UC1, 5000 units/m) with strictly increasing timestamps.
 class RgbdPipeline {
   public:
     explicit RgbdPipeline(const PipelineConfig &config = {});

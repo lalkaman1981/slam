@@ -1,8 +1,7 @@
 #include "bench.hpp"
 #include "linalg.hpp"
 
-// an SPD system shaped like a pose-graph normal matrix (6 unknowns per keyframe);
-// measures one Cholesky solve, the linear solver of local BA and pose-graph optimization
+// SPD system shaped like a pose-graph normal matrix (6 unknowns per keyframe); times one Cholesky solve.
 long long run(const std::string& path) {
     const auto system = read_system(path);
 
@@ -21,15 +20,14 @@ long long run(const std::string& path) {
     slam::DenseMatrix A(system.n, system.n);
     for (size_t r = 0; r < system.n; ++r)
         for (size_t c = 0; c < system.n; ++c) A(r, c) = system.A[r * system.n + c];
-    std::vector<double> x;
     const slam::execution_context context(bench_mode);
 
     auto start_time = get_current_time_fenced();
-    const bool solved = slam::solveCholesky(A, system.b, x, context);
+    const auto x = slam::solveCholesky(A, system.b, context);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 
-    sink = sink + (solved ? micro(x[0]) : -1);
+    sink = sink + (x ? micro((*x)[0]) : -1);
 #endif
     return to_ns(total_time);
 }

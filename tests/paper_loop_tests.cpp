@@ -62,8 +62,7 @@ struct LoopFixture {
         current = slam::insertKeyframe(map, second, drifted);
         slam::createLandmarks(map, current, slam::unmatchedFeatures(map, current));
         check(map.landmarks.size() == 160, "fixture failed to create duplicate map points");
-        // The geometry is already in the map; neither refinement nor RANSAC may
-        // require a sensor depth sample from the stored keyframe images.
+        // Refinement and RANSAC must not need sensor depth from the stored keyframe images; zero it.
         for (auto &[id, keyframe] : map.keyframes)
             std::fill(keyframe.frame.depths.begin(), keyframe.frame.depths.end(), 0.0f);
     }
@@ -109,9 +108,7 @@ slam::Map checkMapGeometry(const LoopFixture &fixture, const slam::execution_con
               << corrected.keyframes.at(fixture.current).parentId << '\n';
     const double initialError = poseError(fixture.map.keyframes.at(fixture.current).T_cw, fixture.truth);
     const double correctedError = poseError(corrected.keyframes.at(fixture.current).T_cw, fixture.truth);
-    // Fusion connects this minimal two-keyframe fixture's spanning tree. The old
-    // odometry and new loop each have identity information, so the optimum balances
-    // their conflicting translations instead of satisfying the loop exactly.
+    // Odometry and loop have equal information, so the optimum splits the conflict and halves the error.
     check(std::abs(correctedError - 0.5 * initialError) < 1e-4,
           "loop graph did not balance its odometry and loop measurements");
     check(result.graph.finalChi2 < result.graph.initialChi2,

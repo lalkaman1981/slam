@@ -182,10 +182,7 @@ bool sameMap(const Map &a, const Map &b) {
     return true;
 }
 
-// Two cameras `baseline` metres apart along x, four rows of 30 keypoints. Descriptors repeat
-// every five keypoints, so most keypoints have several equally close partners on their
-// epipolar line and the greedy pairing with its tie rule decides the pairs. Only the first
-// keypoint has depth; it gives the covisibility link.
+// Two cameras `baseline` m apart, 4 rows of 30 keypoints; descriptors repeat every 5, so ties decide the pairs.
 Frame stereoRowFrame(int id, double baseline, const CameraIntrinsics &camera) {
     Frame frame;
     frame.id = id;
@@ -202,8 +199,7 @@ Frame stereoRowFrame(int id, double baseline, const CameraIntrinsics &camera) {
     return frame;
 }
 
-// Every keypoint has depth and its own descriptor. With twins, every fourth point also has a
-// twin 0.4 px away with the same descriptor, so two landmarks compete for one keypoint.
+// Full depth, unique descriptors; twins add a 0.4 px copy of every 4th keypoint, so two landmarks compete.
 Frame depthGridFrame(int id, double baseline, bool twins, const CameraIntrinsics &camera) {
     Frame frame;
     frame.id = id;
@@ -258,8 +254,7 @@ void testParallelTriangulationAndFusion() {
     const int created = triangulateNewLandmarks(triangulatedSerial, current, serial);
     require(created > 40, "triangulation fixture created too few points to test chunks");
 
-    // The slot list repeats every landmark: in the second round each one has been changed by
-    // this pass and must be searched again.
+    // Each landmark appears twice: after the first pass changes it, the second round must search it again.
     FusionFixture fusionSerial;
     std::vector<int> slots = fusionSerial.referenceIds;
     slots.insert(slots.end(), fusionSerial.referenceIds.begin(), fusionSerial.referenceIds.end());

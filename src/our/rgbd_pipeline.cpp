@@ -20,8 +20,7 @@ PipelineConfig checkedConfig(const PipelineConfig &config) {
         config.maxFeatures < static_cast<int>(MIN_INLIERS) || config.mapping.minInitialPoints < 3 ||
         !std::isfinite(c.bf) || c.bf <= 0)
         throw std::invalid_argument("Invalid camera or pipeline configuration");
-    if (config.mapping.levels != 8 || std::abs(config.mapping.scaleFactor - 1.3) > 1e-12)
-        throw std::invalid_argument("Upstream features use eight pyramid levels with scale 1.3");
+    // The pyramid matches person 1's extractor at compile time (integration_adapters.cpp).
     return config;
 }
 std::unique_ptr<execution_context> makeContext(const PipelineConfig &config) {
@@ -65,8 +64,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
         ORB_Descriptor descriptor{};
         descriptor.descriptor = toTrackingDescriptor(lm.descriptor);
         descriptor.candidate.level = view.predictedLevel;
-        // A representative point's angle is not a current-camera orientation. Disable
-        // angle filtering below; geometry supplies the final association test.
+        // A representative point has no camera orientation, so angle filtering is off; geometry decides.
         candidates.push_back(
             {descriptor, static_cast<float>(view.u), static_cast<float>(view.v), view.predictedLevel});
         points.emplace_back(lm.position[0], lm.position[1], lm.position[2]);
@@ -75,8 +73,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
     }
     const auto projectedMatches =
         ::match_frame2map(frame.features, candidates, 15.0f, 1, 1.3, 80, 0.8, false);
-    // Carry verified frame-to-frame associations forward. Rematching these points
-    // would unnecessarily lose observations to the projection matcher's ratio test.
+    // Carry verified frame-to-frame associations forward; rematching loses observations to the ratio test.
     orb_matches_t matches;
     std::set<int> usedLandmarks;
     for (size_t feature = 0; feature < seedIds.size(); ++feature) {

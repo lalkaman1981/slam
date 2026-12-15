@@ -13,11 +13,7 @@
 
 #include "slam_types.hpp"
 
-// serial_simd backend, chosen at compile time. Explicit intrinsics are used where they
-// exist; other GCC/Clang targets use portable vector extensions, which the compiler
-// lowers to the target's SIMD unit (RVV, VSX, wasm simd128, ...) or to scalar code.
-// SLAM_SIMD_FORCE_PORTABLE / SLAM_SIMD_FORCE_SCALAR override detection so every
-// backend can be built and tested on one machine.
+// SIMD backend: NEON, SSE2, vector extensions, else scalar; SLAM_SIMD_FORCE_PORTABLE/_SCALAR override.
 #if defined(SLAM_SIMD_FORCE_SCALAR)
 #define SLAM_SIMD_SCALAR 1
 #elif defined(SLAM_SIMD_FORCE_PORTABLE)
@@ -42,9 +38,6 @@
 #endif
 
 namespace slam::detail {
-
-// Work for ExecutionMode::Parallel is split by execution_context::parallel_for
-// (execution_context.hpp); this header holds the SIMD building blocks.
 
 // Two independent observations per vector. No approximate reciprocal or fast-math.
 struct Double2 {
@@ -127,12 +120,15 @@ inline constexpr const char *simdBackend() {
 #endif
 }
 
-// Contiguous, unaligned loads work with std::vector storage on every backend. Keep
-// separate multiply/add operations and handle the tail without reading past it.
-inline double innerProduct(std::span<const double> a, std::span<const double> b, ExecutionMode mode) {
+// Separate multiply and add operations; the tail is handled without reading past it.
+constexpr double innerProduct(std::span<const double> a, std::span<const double> b, ExecutionMode mode) {
     assert(a.size() == b.size());
     double sum = 0.0;
     std::size_t i = 0;
+    // Intrinsics cannot run during constant evaluation, so every mode takes the scalar (Serial) loop.
+    if consteval {
+        mode = ExecutionMode::Serial;
+    }
     if (mode == ExecutionMode::SerialSimd) {
         Double2 first, second;
         for (; i + 3 < a.size(); i += 4) {

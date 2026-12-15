@@ -1,11 +1,11 @@
 #pragma once
 
-// Execution mode plus, for ExecutionMode::Parallel, the thread pool that runs the work. The pool
-// is created once by the owner (RgbdPipeline, a test, a benchmark) and reused by every mapping
-// call, instead of starting threads on each call. There is no global pool (HIC 3.3.1).
+// Execution mode plus the Parallel thread pool; the owner creates it once and every mapping call reuses it.
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
@@ -29,6 +29,13 @@ inline constexpr std::size_t cache_line_size = 64; // lecture p.5; libc++ does n
 // Default number of threads for ExecutionMode::Parallel: the hardware threads, at most this many.
 inline constexpr std::size_t max_default_threads = 8;
 
+static_assert(std::has_single_bit(cache_line_size), "alignas needs a power of two");
+static_assert(max_default_threads >= 1, "parallel mode needs at least the calling thread");
+
+// Work for parallel_for: called as function(begin, end) on a half-open index range.
+template <typename Function>
+concept range_function = std::invocable<Function &, std::size_t, std::size_t>;
+
 [[nodiscard]] std::size_t default_thread_count() noexcept;
 
 class execution_context {
@@ -37,22 +44,17 @@ class execution_context {
     explicit execution_context(ExecutionMode mode);
     // thread_count counts the calling thread, which also runs chunks; 1 means no pool.
     execution_context(ExecutionMode mode, std::size_t thread_count);
-    execution_context(const execution_context &) = delete;
-    execution_context &operator=(const execution_context &) = delete;
-    execution_context(execution_context &&) = delete;
-    execution_context &operator=(execution_context &&) = delete;
+    execution_context(const execution_context &) = delete("the context owns the pool that parallel_for uses");
+    execution_context &operator=(const execution_context &) = delete("the context owns the pool that parallel_for uses");
+    execution_context(execution_context &&) = delete("the context owns the pool that parallel_for uses");
+    execution_context &operator=(execution_context &&) = delete("the context owns the pool that parallel_for uses");
     ~execution_context();
 
     [[nodiscard]] ExecutionMode mode() const noexcept;
     [[nodiscard]] std::size_t thread_count() const noexcept;
 
-    // Calls function(begin, end) for the chunks [k * grain, min((k + 1) * grain, count)).
-    // The chunks do not depend on the number of threads, so a function that writes only the
-    // outputs of its own indices gives the same result for any thread count; the caller then
-    // combines the outputs in index order. The calling thread runs chunks too and waits only
-    // for chunks that have started, so a parallel_for inside a chunk cannot deadlock. The first
-    // exception, in chunk order, is rethrown after every chunk has finished.
-    template <typename Function> void parallel_for(std::size_t count, std::size_t grain, Function function) const;
+    // Fixed chunks: same result for any thread count; nested calls cannot deadlock; first exception rethrown.
+    template <range_function Function> void parallel_for(std::size_t count, std::size_t grain, Function function) const;
 
   private:
     struct alignas(cache_line_size) chunk_counter_t {
@@ -71,7 +73,7 @@ class execution_context {
     std::unique_ptr<thread_pool> pool_m; // only for ExecutionMode::Parallel with two or more threads
 };
 
-template <typename Function>
+template <range_function Function>
 void execution_context::parallel_for(std::size_t count, std::size_t grain, Function function) const {
     if (count == 0U) {
         return;
@@ -86,8 +88,7 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
     const auto state = std::make_shared<parallel_for_state_t>();
     state->errors.resize(chunks);
     Function *const work = &function;
-    // Late helpers find no chunk left and return without touching `work`, so the pointer is
-    // never used after this call returns.
+    // Late helpers find no chunk left and never touch `work`, so it is unused after this call returns.
     auto run_chunks = [state, work, chunk, chunks, count]() {
         for (;;) {
             const std::size_t k = state->next_chunk.value.fetch_add(1U);
@@ -100,7 +101,7 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
                 state->errors[k] = std::current_exception();
             }
             if (state->finished_chunk.value.fetch_add(1U) + 1U == chunks) {
-                const std::lock_guard<std::mutex> lock(state->finished_mutex);
+                const std::lock_guard<std::mutex> _(state->finished_mutex);
                 state->all_finished.notify_all();
             }
         }

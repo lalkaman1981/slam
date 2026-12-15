@@ -19,8 +19,8 @@ constexpr int kDistributionGrid = 4;
 constexpr std::size_t kGroupNeighbors = 10;
 constexpr double kGroupRetainRatio = 0.75;
 constexpr double kLoopReprojectionChi2 = 10.0;
-constexpr std::size_t candidate_grain = 1;  // one keyframe comparison or loop check per chunk
-constexpr std::size_t correction_grain = 64; // map points moved per chunk
+constexpr std::size_t candidate_grain = 1; // each item is a whole keyframe comparison or loop check
+constexpr std::size_t correction_grain = 64;
 
 int covisibilityWeight(const Map &map, int a, int b) {
     const auto &weights = map.keyframes.at(a).covisibilityWeights;
@@ -28,9 +28,7 @@ int covisibilityWeight(const Map &map, int a, int b) {
     return it == weights.end() ? 0 : it->second;
 }
 
-// Sec. VII-B: search in both cameras and accept only reciprocal map-point
-// matches. The transformation has unit scale because this project initializes
-// from metric depth.
+// Sec. VII-B: search in both cameras, keep reciprocal matches; the transform has unit scale (metric depth).
 void guidedLoopMatches(const Map &map, const Keyframe &current, const Keyframe &candidate,
                        const Pose &T_current_candidate, std::vector<int> &matches) {
     std::vector<bool> usedCurrent(current.landmarkIds.size()), usedCandidate(candidate.landmarkIds.size());
@@ -55,7 +53,7 @@ void guidedLoopMatches(const Map &map, const Keyframe &current, const Keyframe &
             if (!project(point, map.camera, u, v)) continue;
             const double distance = norm(point);
             if (distance < 0.8 * landmark.minDistance || distance > 1.2 * landmark.maxDistance) continue;
-            const int level = predictScaleLevel(map, landmark, distance);
+            const int level = predictScaleLevel(landmark, distance);
             int bestDistance = 101;
             for (int index : featuresInArea(map, target, u, v, 7.5 * map.scaleFactors[level],
                                             std::max(0, level - 1), level)) {
@@ -80,10 +78,7 @@ void guidedLoopMatches(const Map &map, const Keyframe &current, const Keyframe &
     }
 }
 
-// Fixed-scale form of the paper's OptimizeSim3 objective: both image
-// reprojections, octave information and Huber loss. Reuse our batched BA
-// kernels and native 6x6 solver. Neither map points nor keyframes are mutated
-// while evaluating a candidate.
+// Objective: reprojection in both cameras with octave information and Huber loss, reusing the BA kernels.
 int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyframe &candidate,
                             std::vector<int> &matches, Pose &T_current_candidate,
                             const execution_context &context, double &meanReprojectionChi2) {
@@ -160,15 +155,16 @@ int refineLoopTransformImpl(const Map &map, const Keyframe &current, const Keyfr
                 gradient += weight * (J.transpose() * r.error);
             }
             DenseMatrix damped(6, 6);
-            std::vector<double> rhs(6), increment;
+            std::vector<double> rhs(6);
             for (std::size_t r = 0; r < 6; ++r) {
                 rhs[r] = -gradient[r];
                 for (std::size_t c = 0; c < 6; ++c) damped(r, c) = H(r, c);
                 damped(r, r) += lambda * std::max(1.0, H(r, r));
             }
-            if (!solveCholesky(damped, rhs, increment, context)) break;
+            const auto increment = solveCholesky(damped, rhs, context);
+            if (!increment) break;
             Vec6 delta;
-            std::copy(increment.begin(), increment.end(), delta.data.begin());
+            std::copy(increment->begin(), increment->end(), delta.data.begin());
             const Pose before = problem.poses[0];
             problem.poses[0] = composePose(expSE3(delta), before);
             problem.poses[1] = inversePose(problem.poses[0]);
@@ -289,8 +285,7 @@ std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_co
             representatives.push_back(bestId);
     }
 
-    // Temporal consistency: a candidate group must overlap groups from previous keyframes
-    // three consecutive times.
+    // Temporal consistency: a candidate group must overlap groups of previous keyframes three times in a row.
     std::vector<ConsistentGroup> currentGroups;
     std::vector<bool> groupExtended(map.consistentGroups.size(), false);
     std::vector<int> accepted;
@@ -327,9 +322,7 @@ LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId
     const Keyframe &current = map.keyframes.at(keyframeId);
     const Keyframe &candidate = map.keyframes.at(candidateId);
 
-    // Both sides must refer to persistent map points, as in the paper's
-    // Sim3Solver. Sensor depth is used when points are created, not to gate an
-    // existing loop.
+    // Both sides must be persistent map points, as in the paper's Sim3Solver; sensor depth gates nothing.
     std::vector<Match> matches;
     std::vector<Vec3> currentPoints, candidatePoints;
     for (const Match &m : matchFrames(current.frame, candidate.frame, mode)) {
@@ -448,9 +441,7 @@ PoseGraph buildEssentialGraph(const Map &map, int currentId, int loopId,
             addCorrectedLink(i, j);
         }
     }
-    // The geometrically verified loop is a constraint even when fusion introduced
-    // no new shared-point edge (for example, all corresponding points were
-    // already fused).
+    // The verified loop is always a constraint, even if fusion created no new shared-point edge.
     addCorrectedLink(currentId, loopId);
 
     // Spanning tree, previous loop edges and strong covisibility edges, measured before correction.
@@ -541,8 +532,7 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
         updateCovisibility(map, id);
     result.correctedKeyframes = static_cast<int>(corrected.size());
 
-    // Snapshot every old neighborhood before fusion changes reciprocal
-    // connections.
+    // Snapshot every old neighborhood before fusion changes reciprocal connections.
     std::map<int, std::set<int>> previousConnections;
     for (int id : connected) {
         const auto previous = connectedKeyframes(map, id);
@@ -565,7 +555,6 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
             ++result.fusedLandmarks;
         }
     }
-    // Project the loop-side points into all corrected keyframes and fuse.
     for (const auto &[id, Tcorr] : corrected)
         result.fusedLandmarks += fuseLandmarksIntoKeyframe(map, id, geometry.loopLandmarkIds,
                                                            map.config.loopFuseRadius, false, true, context);
@@ -608,8 +597,6 @@ LoopClosureResult runLoopClosing(Map &map, int keyframeId, const execution_conte
     const std::vector<int> candidates = findLoopCandidates(map, keyframeId, context);
     result.candidates = static_cast<int>(candidates.size());
     std::vector<LoopGeometry> geometries(candidates.size());
-    // Each candidate is checked against the read-only map; the checks may split their own work
-    // on the same context, because parallel_for allows nesting.
     context.parallel_for(candidates.size(), candidate_grain,
                          [&map, &candidates, &geometries, &context, keyframeId](std::size_t begin, std::size_t end) {
                              for (std::size_t i = begin; i < end; ++i)

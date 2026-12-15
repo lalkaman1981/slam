@@ -1,9 +1,9 @@
 #pragma once
 
-// Map, keyframes and map points following ORB-SLAM (Mur-Artal, Montiel, Tardos,
-// IEEE T-RO 2015, arXiv:1502.00956), adapted to RGB-D input as in ORB-SLAM2.
-// Section references (Sec. III-C, VI-B, ...) point to that paper.
+// ORB-SLAM map (T-RO 2015, arXiv:1502.00956) with ORB-SLAM2 RGB-D changes; Sec. numbers cite the 2015 paper.
 
+#include <array>
+#include <cstddef>
 #include <map>
 #include <set>
 #include <utility>
@@ -14,11 +14,32 @@
 
 namespace slam {
 
-struct MapConfig {
-    // ORB scale pyramid (Sec. III-A, 8 levels, factor 1.3).
-    double scaleFactor = 1.3;
-    int levels = 8;
+// Person 1's ORB pyramid (Sec. III-A); integration_adapters.cpp checks pyramid_scale against PYRAMID_SCALE.
+inline constexpr std::size_t pyramid_levels = 8;
+inline constexpr double pyramid_scale = 1.3;
 
+struct pyramid_tables_t {
+    std::array<double, pyramid_levels> scale{};
+    std::array<double, pyramid_levels> sigma2{};     // scale^2, the variance of a level's keypoints
+    std::array<double, pyramid_levels> inv_sigma2{}; // 1 / scale^2, the observation information
+};
+
+// Repeated multiplication; std::pow differs from it from level 3 up (see integration_adapters.cpp).
+consteval pyramid_tables_t make_pyramid_tables() {
+    pyramid_tables_t tables;
+    double s = 1.0;
+    for (std::size_t level = 0; level < pyramid_levels; ++level) {
+        tables.scale[level] = s;
+        tables.sigma2[level] = s * s;
+        tables.inv_sigma2[level] = 1.0 / (s * s);
+        s *= pyramid_scale;
+    }
+    return tables;
+}
+
+inline constexpr pyramid_tables_t pyramid = make_pyramid_tables();
+
+struct MapConfig {
     // New keyframe decision (Sec. V-E).
     int maxFramesAfterRelocalization = 20;
     int maxFramesBetweenKeyframes = 20;
@@ -101,7 +122,7 @@ struct Landmark {
     int id = -1;
     Vec3 position{};
     Vec3 normal{};            // mean viewing direction
-    Descriptor descriptor{};  // representative ORB descriptor
+    Descriptor descriptor{};
     double minDistance = 0.0; // scale invariance limits
     double maxDistance = 0.0;
     std::map<int, int> observations; // keyframe id -> keypoint index
@@ -115,8 +136,7 @@ struct Landmark {
     int correctedReferenceId = -1;
 };
 
-// Frame pose stored relative to its reference keyframe, so that it follows map corrections
-// (ORB-SLAM saves the full-frame trajectory this way).
+// Frame pose relative to its reference keyframe, so it follows map corrections (as in ORB-SLAM).
 struct FrameRecord {
     double timestamp = 0.0;
     int referenceKeyframeId = -1;
@@ -131,9 +151,10 @@ struct ConsistentGroup {
 struct Map {
     CameraIntrinsics camera;
     MapConfig config;
-    std::vector<double> scaleFactors;
-    std::vector<double> levelSigma2;
-    std::vector<double> invLevelSigma2;
+    // Aliases of the pyramid tables under the ORB-SLAM names.
+    static constexpr const std::array<double, pyramid_levels> &scaleFactors = pyramid.scale;
+    static constexpr const std::array<double, pyramid_levels> &levelSigma2 = pyramid.sigma2;
+    static constexpr const std::array<double, pyramid_levels> &invLevelSigma2 = pyramid.inv_sigma2;
 
     std::map<int, Keyframe> keyframes;
     std::map<int, Landmark> landmarks;
@@ -180,14 +201,11 @@ void chooseRepresentativeDescriptor(Map &map, int landmarkId);
 int cullLandmarks(Map &map, int currentKeyframeId);
 void updateCovisibility(Map &map, int keyframeId);
 
-// ---- Local mapping steps from Sec. VI that the plan table folds into updateMap ----
-// Both search in parallel on the context and apply the results in serial order (same result in
-// every mode and for any thread count).
+// Sec. VI steps within updateMap: parallel search, serial apply, same result in every mode and thread count.
 int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &context);
 int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &context);
 int cullKeyframes(Map &map, int currentKeyframeId);
 
-// ---- Map maintenance helpers ----
 std::vector<int> unmatchedFeatures(const Map &map, int keyframeId);
 int resolveLandmarkId(const Map &map, int landmarkId); // follows replacements, -1 if bad
 void addObservation(Map &map, int landmarkId, int keyframeId, int keypointIdx);
@@ -196,11 +214,10 @@ void setLandmarkBad(Map &map, int landmarkId);
 void replaceLandmark(Map &map, int oldId, int newId);
 void setKeyframeBad(Map &map, int keyframeId);
 void updateNormalAndDepth(Map &map, int landmarkId);
-int predictScaleLevel(const Map &map, const Landmark &landmark, double distance);
+int predictScaleLevel(const Landmark &landmark, double distance);
 // All connected active keyframes, strongest first, including weak connections.
 std::vector<int> connectedKeyframes(const Map &map, int keyframeId);
-// Default: >= covisibilityMinShared, or the strongest neighbor if none qualifies.
-// Explicit positive minWeight filters all connections without the fallback.
+// Default: >= covisibilityMinShared or the strongest neighbor; a positive minWeight filters, no fallback.
 std::vector<int> covisibleKeyframes(const Map &map, int keyframeId, int minWeight = 0);
 std::vector<int> bestCovisibleKeyframes(const Map &map, int keyframeId, std::size_t n);
 int trackedLandmarks(const Map &map, int keyframeId, int minObservations);
@@ -210,8 +227,7 @@ std::vector<int> featuresInArea(const Map &map, const Keyframe &keyframe, double
 int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &landmarkIds,
                               double radiusFactor, bool checkReprojection, bool preferIncoming,
                               const execution_context &context);
-// Matches landmarks to unassociated keypoints by projection with the given pose
-// (ORB-SLAM ORBmatcher::SearchByProjection). Fills matchedLandmarks, returns new matches.
+// ORB-SLAM SearchByProjection with the given pose; fills matchedLandmarks, returns the new match count.
 int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_cw,
                        const std::vector<int> &landmarkIds, std::vector<int> &matchedLandmarks,
                        double radiusFactor);

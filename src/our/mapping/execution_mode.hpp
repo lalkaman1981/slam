@@ -4,8 +4,7 @@ namespace slam {
 
 enum class ExecutionMode { Serial, SerialSimd, Parallel };
 
-// Backend compiled for ExecutionMode::SerialSimd: "neon", "sse2", "vector-extensions"
-// (portable GCC/Clang vectors) or "scalar" (no vector support in the compiler).
+// Backend of ExecutionMode::SerialSimd: "neon", "sse2", "vector-extensions" (GCC/Clang vectors) or "scalar".
 const char *simdBackendName() noexcept;
 
 } // namespace slam

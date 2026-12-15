@@ -1,5 +1,4 @@
-// Tests of thread_pool and execution_context::parallel_for (person 3, parallel mode).
-// Also meant for the ThreadSanitizer build (-DSLAM_TSAN=ON).
+// Tests of thread_pool and execution_context::parallel_for (person 3); also meant for -DSLAM_TSAN=ON.
 
 #include "execution_context.hpp"
 #include "thread_pool.hpp"
@@ -107,8 +106,7 @@ void test_first_exception_in_chunk_order() {
         std::atomic<int> finished{0};
         std::string message;
         try {
-            // Chunks of 4: index 13 is in chunk 3, index 29 in chunk 7. With one thread the whole
-            // range is one call, which also stops at index 13.
+            // Grain 4: 13 is in chunk 3, 29 in chunk 7; with one thread the single call also stops at 13.
             context.parallel_for(40, 4, [&finished](std::size_t begin, std::size_t end) {
                 for (std::size_t i = begin; i < end; ++i) {
                     if (i == 29) {

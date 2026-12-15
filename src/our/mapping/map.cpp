@@ -20,11 +20,11 @@ constexpr int kNone = -1;
 constexpr double kEpipolarChi2 = 3.84; // 95% chi-square, 1 DoF
 constexpr int kLocalMapMaxKeyframes = 80;
 // Items per parallel chunk (execution_context::parallel_for). The chunks never change results.
-constexpr std::size_t visible_grain = 128;      // landmarks in findVisibleLandmarks
+constexpr std::size_t visible_grain = 128;
 constexpr std::size_t triangulation_grain = 16; // keypoints, each compared with a whole keyframe
 constexpr std::size_t pair_grain = 16;          // keypoint pairs triangulated (4x4 eigenproblem each)
-constexpr std::size_t fusion_grain = 64;        // landmarks projected and matched
-constexpr std::size_t refresh_grain = 32;       // landmarks whose descriptor and normal are updated
+constexpr std::size_t fusion_grain = 64;
+constexpr std::size_t refresh_grain = 32;
 
 std::size_t toIndex(int i) { return static_cast<std::size_t>(i); }
 
@@ -99,12 +99,7 @@ struct triangulation_candidate_t {
     int distance = 0;
 };
 
-// Unassociated keypoint pairs satisfying the epipolar constraint (ORB-SLAM SearchForTriangulation,
-// brute force instead of the BoW vocabulary tree). LocalMapping disables the orientation histogram.
-// The serial greedy pass gives each i1, in order, the closest still unused i2 (the last one on
-// a tie). Here the candidates of every i1 are found in parallel against the starting state and
-// sorted the same way; the greedy pass then only checks which ones are still unused, so the
-// pairs are the same in every mode.
+// SearchForTriangulation without BoW: parallel candidates, serial greedy pairing, same pairs in every mode.
 std::vector<std::pair<int, int>> searchForTriangulation(const Map &map, const Keyframe &kf1, const Keyframe &kf2,
                                                         const Mat3 &F12, const execution_context &context) {
     const CameraIntrinsics &cam = map.camera;
@@ -192,8 +187,7 @@ bool triangulateDLT(const Vec3 &xn1, const Vec3 &xn2, const Pose &T1, const Pose
     return true;
 }
 
-// Sec. VI-C checks of one candidate pair: parallax, DLT, positive depth, reprojection error
-// and scale consistency. Reads only the two keyframes; X is the new point when it returns true.
+// Sec. VI-C pair checks: parallax, DLT, depth, reprojection, scale. Reads only the two keyframes.
 bool triangulatePair(const Map &map, const Keyframe &kf1, const Keyframe &kf2, int i1, int i2, Vec3 &X) {
     const MapConfig &cfg = map.config;
     const CameraIntrinsics &cam = map.camera;
@@ -218,24 +212,21 @@ bool triangulatePair(const Map &map, const Keyframe &kf1, const Keyframe &kf2, i
     };
     if (!reprojectionOk(x1, kp1) || !reprojectionOk(x2, kp2)) return false;
 
-    // Scale consistency between the distance ratio and the pyramid level ratio.
     const double dist1 = norm(X - cameraCenter(kf1.T_cw));
     const double dist2 = norm(X - cameraCenter(kf2.T_cw));
     if (dist1 == 0.0 || dist2 == 0.0) return false;
-    const double ratioFactor = 1.5 * cfg.scaleFactor;
+    const double ratioFactor = 1.5 * pyramid_scale;
     const double ratioDist = dist2 / dist1;
     const double ratioOctave = map.scaleFactors[toIndex(kp1.octave)] / map.scaleFactors[toIndex(kp2.octave)];
     return !(ratioDist * ratioFactor < ratioOctave || ratioDist > ratioOctave * ratioFactor);
 }
 
-// Result of the projection search of one landmark slot against one keyframe.
 struct fusion_match_t {
     int landmarkId = kNone; // the slot resolved when searching; kNone if it is bad
-    int keypoint = kNone;   // matched keypoint, kNone when there is none
+    int keypoint = kNone;
 };
 
-// ORBmatcher::Fuse search for one landmark: projection, distance and viewing-angle checks, then
-// the closest descriptor among keypoints of the predicted level. Reads the map only.
+// One-landmark search of ORBmatcher::Fuse. Reads the map only, so it is safe to call in parallel.
 fusion_match_t searchFusionMatch(const Map &map, const Keyframe &kf, int slot, double radiusFactor,
                                  bool checkReprojection) {
     const CameraIntrinsics &cam = map.camera;
@@ -253,7 +244,7 @@ fusion_match_t searchFusionMatch(const Map &map, const Keyframe &kf, int slot, d
     if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) return match;
     if (dot(PO, lm.normal) < 0.5 * dist) return match;
 
-    const int level = predictScaleLevel(map, lm, dist);
+    const int level = predictScaleLevel(lm, dist);
     const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
     int bestDist = 256, bestIdx = kNone;
     for (int idx : featuresInArea(map, kf, u, v, radius, -1, -1)) {
@@ -288,22 +279,8 @@ Map createMap(const CameraIntrinsics &camera, const MapConfig &config) {
     Map map;
     map.camera = camera;
     map.config = config;
-    map.scaleFactors.resize(toIndex(config.levels));
-    map.levelSigma2.resize(toIndex(config.levels));
-    map.invLevelSigma2.resize(toIndex(config.levels));
-    double s = 1.0;
-    for (std::size_t l = 0; l < map.scaleFactors.size(); ++l) {
-        map.scaleFactors[l] = s;
-        map.levelSigma2[l] = s * s;
-        map.invLevelSigma2[l] = 1.0 / (s * s);
-        s *= config.scaleFactor;
-    }
     return map;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Map maintenance helpers
-// ---------------------------------------------------------------------------------------------
 
 int resolveLandmarkId(const Map &map, int landmarkId) {
     for (std::size_t guard = 0; landmarkId >= 0 && guard < map.landmarks.size(); ++guard) {
@@ -377,8 +354,7 @@ void setKeyframeBad(Map &map, int keyframeId) {
     }
     kf.covisibilityWeights.clear();
 
-    // Reassign children in the spanning tree: each child takes the most covisible keyframe among
-    // the parent and already reassigned children (ORB-SLAM KeyFrame::SetBadFlag).
+    // Each child takes the most covisible of the parent and reassigned children (ORB-SLAM SetBadFlag).
     std::set<int> parentCandidates{kf.parentId};
     std::set<int> children = kf.childIds;
     while (!children.empty()) {
@@ -438,10 +414,10 @@ void updateNormalAndDepth(Map &map, int landmarkId) {
     lm.minDistance = lm.maxDistance / map.scaleFactors.back();
 }
 
-int predictScaleLevel(const Map &map, const Landmark &landmark, double distance) {
+int predictScaleLevel(const Landmark &landmark, double distance) {
     const double ratio = landmark.maxDistance / distance;
-    const int level = static_cast<int>(std::ceil(std::log(ratio) / std::log(map.config.scaleFactor)));
-    return std::clamp(level, 0, map.config.levels - 1);
+    const int level = static_cast<int>(std::ceil(std::log(ratio) / std::log(pyramid_scale)));
+    return std::clamp(level, 0, static_cast<int>(pyramid_levels) - 1);
 }
 
 std::vector<int> connectedKeyframes(const Map &map, int keyframeId) {
@@ -466,8 +442,6 @@ std::vector<int> covisibleKeyframes(const Map &map, int keyframeId, int minWeigh
     const int threshold = minWeight > 0 ? minWeight : map.config.covisibilityMinShared;
     const auto end = std::find_if(ids.begin(), ids.end(),
                                   [&](int id) { return weights.at(id) < threshold; });
-    // Default searches retain one strongest neighbor if none reaches the threshold.
-    // Explicit thresholds (e.g. the Essential Graph) have no fallback.
     if (minWeight == 0 && end == ids.begin() && !ids.empty())
         ids.resize(1);
     else
@@ -522,10 +496,6 @@ std::vector<int> unmatchedFeatures(const Map &map, int keyframeId) {
     return unmatched;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Plan functions
-// ---------------------------------------------------------------------------------------------
-
 int initializeMap(Map &map, const Frame &firstFrame) {
     if (!map.keyframes.empty()) throw std::logic_error("initializeMap: map is already initialized");
     const auto validDepth =
@@ -547,7 +517,7 @@ int initializeMap(Map &map, const Frame &firstFrame) {
 bool shouldInsertKeyframe(const Frame &frame, const TrackingResult &tracking, const Map &map) {
     const MapConfig &cfg = map.config;
     if (!tracking.ok || map.keyframes.empty() || !cfg.localMappingIdle) return false;
-    // Culled keyframes remain as trajectory references, not active map members.
+    // Count active keyframes; culled ones remain only as trajectory references.
     const int nKeyframes = static_cast<int>(std::count_if(
         map.keyframes.begin(), map.keyframes.end(), [](const auto &entry) { return !entry.second.bad; }));
 
@@ -705,7 +675,7 @@ std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap
                                       continue;
                                   const double viewCos = dot(PO, lm.normal) / dist;
                                   if (viewCos < 0.5) continue;
-                                  candidates[i] = {id, u, v, predictScaleLevel(map, lm, dist), viewCos};
+                                  candidates[i] = {id, u, v, predictScaleLevel(lm, dist), viewCos};
                                   keep[i] = 1;
                               }
                           });
@@ -732,8 +702,7 @@ int associateObservations(Map &map, int keyframeId, const TrackingResult &tracki
 }
 
 std::vector<int> createLandmarks(Map &map, int keyframeId, const std::vector<int> &unmatched) {
-    // ORB-SLAM2 RGB-D: create points from the closest depths first; keep going past the close
-    // threshold until at least minNewPointsPerKeyframe points are associated.
+    // ORB-SLAM2 RGB-D: closest depths first, past the close threshold until enough new points exist.
     const Keyframe &kf = map.keyframes.at(keyframeId);
     const std::set<int> candidates(unmatched.begin(), unmatched.end());
     std::vector<int> order;
@@ -792,8 +761,7 @@ void chooseRepresentativeDescriptor(Map &map, int landmarkId) {
 }
 
 int cullLandmarks(Map &map, int currentKeyframeId) {
-    // Sec. VI-B: during its first three keyframes a new point must be found in more than 25% of
-    // the frames where it is predicted visible and, after one keyframe, be seen by three keyframes.
+    // Sec. VI-B: in its first three keyframes a point needs >25% found/visible, and three observers after one.
     const MapConfig &cfg = map.config;
     int culled = 0;
     std::vector<int> keep;
@@ -848,10 +816,7 @@ void updateCovisibility(Map &map, int keyframeId) {
 }
 
 int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &context) {
-    // Sec. VI-C: triangulate unmatched ORB features with the most covisible keyframes. Neighbours
-    // stay in order, because each one sees the points created with the previous ones. For one
-    // neighbour the search and the pair checks run in parallel; the points are then created in
-    // pair order, so they get the same IDs in every mode.
+    // Sec. VI-C: neighbours run in order, and points are created in pair order, so IDs match in every mode.
     const MapConfig &cfg = map.config;
     const std::vector<int> neighbors =
         bestCovisibleKeyframes(map, keyframeId, toIndex(cfg.triangulationNeighbors));
@@ -895,9 +860,7 @@ int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &c
 int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &landmarkIds,
                               double radiusFactor, bool checkReprojection, bool preferIncoming,
                               const execution_context &context) {
-    // Every slot is searched in parallel against the starting map. The fusions are then applied
-    // in slot order, as in a serial pass. A slot whose landmark this pass has already changed (or
-    // that now resolves to another landmark) is searched again, so the result matches serial.
+    // Parallel search, serial apply in slot order; slots changed earlier in this pass are searched again.
     std::vector<fusion_match_t> matches(landmarkIds.size());
     {
         const Keyframe &kf = map.keyframes.at(keyframeId);
@@ -911,7 +874,7 @@ int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &
     }
 
     int fused = 0;
-    std::set<int> changed; // landmarks this pass has modified
+    std::set<int> changed;
     for (std::size_t s = 0; s < landmarkIds.size(); ++s) {
         fusion_match_t match = matches[s];
         const int current = resolveLandmarkId(map, landmarkIds[s]);
@@ -961,7 +924,7 @@ int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_c
         if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) continue;
         if (dot(PO, lm.normal) < 0.5 * dist) continue;
 
-        const int level = predictScaleLevel(map, lm, dist);
+        const int level = predictScaleLevel(lm, dist);
         const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
         int bestDist = 256, bestIdx = kNone;
         for (int idx : featuresInArea(map, keyframe, u, v, radius, -1, -1)) {
@@ -984,8 +947,7 @@ int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_c
 }
 
 int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &context) {
-    // Sec. VI-C (end): project the keyframe's points into its neighbours and the neighbours'
-    // points into the keyframe, fusing duplicates (ORB-SLAM LocalMapping::SearchInNeighbors).
+    // Sec. VI-C: fuse points both ways between the keyframe and its neighbours (ORB-SLAM SearchInNeighbors).
     const MapConfig &cfg = map.config;
     std::vector<int> targets;
     std::set<int> targetSet{keyframeId};
@@ -1017,8 +979,7 @@ int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &
     }
     fused += fuseLandmarksIntoKeyframe(map, keyframeId, candidates, cfg.fuseRadius, true, false, context);
 
-    // Each landmark updates only itself from the keyframes, so the order does not matter. A
-    // landmark is listed once, because two threads must not write the same one.
+    // Each landmark updates only itself, so order is free; each is listed once so no two threads write one.
     std::vector<int> refreshed;
     for (int slot : map.keyframes.at(keyframeId).landmarkIds) {
         const int id = resolveLandmarkId(map, slot);
@@ -1037,8 +998,7 @@ int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &
 }
 
 int cullKeyframes(Map &map, int currentKeyframeId) {
-    // Sec. VI-E: discard local keyframes whose points are 90% seen by at least three other
-    // keyframes at the same or finer scale.
+    // Sec. VI-E: discard keyframes whose points are 90% seen by three others at the same or finer scale.
     const MapConfig &cfg = map.config;
     int culled = 0;
     for (int kfId : covisibleKeyframes(map, currentKeyframeId)) {

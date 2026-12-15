@@ -23,7 +23,7 @@ double chi2Threshold(const BAProblem &p, const BAObservation &obs) {
     return obs.hasDepth ? p.chi2Stereo : p.chi2Mono;
 }
 
-// Huber kernel applied to the squared error, as g2o::RobustKernelHuber with delta^2 = threshold.
+// Huber kernel on the squared error, as g2o::RobustKernelHuber with delta^2 = threshold.
 double robustCost(double chi2, double delta2, bool robust) {
     if (!robust || chi2 <= delta2) return chi2;
     return 2.0 * std::sqrt(chi2 * delta2) - delta2;
@@ -42,8 +42,7 @@ struct NormalEquations {
     std::vector<Mat63> B; // pose-point block per observation of a free pose
 };
 
-// Observation indices grouped by owner (a point or a pose) in one flat array, so building the
-// groups costs no allocation per owner.
+// Observation indices grouped by owner (point or pose) in one flat array: no allocation per group.
 struct observation_groups_t {
     std::vector<std::size_t> offsets; // group g is indices[offsets[g], offsets[g + 1])
     std::vector<std::size_t> indices;
@@ -69,8 +68,7 @@ observation_groups_t groupObservations(std::size_t groupCount,
     return groups;
 }
 
-// Which active observations belong to which point and pose. It changes only when observations
-// are deactivated, so optimizeBAProblem builds it once per call, not once per iteration.
+// Active observations per point and pose; built once per optimizeBAProblem call.
 struct observation_layout_t {
     observation_groups_t byPoint;        // ascending observation index
     observation_groups_t byPose;         // free poses only, ascending observation index
@@ -99,14 +97,14 @@ observation_layout_t makeObservationLayout(const BAProblem &problem) {
     return layout;
 }
 
-// Items per parallel chunk (execution_context::parallel_for). Every item writes only its own
-// outputs and every sum keeps the serial order, so the grains change speed, never results. They
-// are sized so that a chunk costs more than handing it to a pool thread (measured on fr1/desk2).
-constexpr std::size_t jacobian_grain = 256;  // observations with Jacobians (even: SIMD pairs)
-constexpr std::size_t residual_grain = 1024; // observations without Jacobians (even: SIMD pairs)
+// Items per chunk, tuned on fr1/desk2. Each item writes its own output, so grains affect only speed.
+constexpr std::size_t jacobian_grain = 256;  // observations with Jacobians
+constexpr std::size_t residual_grain = 1024; // observations without Jacobians
 constexpr std::size_t point_grain = 128;
 constexpr std::size_t pose_grain = 1;
 constexpr std::size_t landmark_grain = 16;
+// SerialSimd evaluates observations in pairs, so even grains keep every pair inside one chunk.
+static_assert(jacobian_grain % 2 == 0 && residual_grain % 2 == 0, "residual grains must keep SIMD pairs whole");
 
 double evaluateCost(const BAProblem &problem, bool robust, const execution_context &context) {
     std::vector<ObservationResidual> residuals;
@@ -124,9 +122,7 @@ double observationWeight(const BAProblem &problem, const BAObservation &obs, con
     return obs.information * robustWeight(r.chi2, chi2Threshold(problem, obs), robust);
 }
 
-// Each pose sums its own blocks (A, gp, and B per observation) and each point its own (C, gx),
-// both in ascending observation order: the order of one serial pass over the observations. So
-// the sums are the same in every mode and for any thread count, with no per-thread buffers.
+// Each pose and point sums its own blocks in serial observation order, so every mode and thread count agrees.
 void buildNormalEquations(const BAProblem &problem, const observation_layout_t &layout,
                           const std::vector<ObservationResidual> &residuals, bool robust, NormalEquations &ne,
                           const execution_context &context) {
@@ -164,11 +160,7 @@ void buildNormalEquations(const BAProblem &problem, const observation_layout_t &
                          });
 }
 
-// Solves the damped system with the points eliminated (Schur complement):
-// (A - B C^-1 B^T) dp = -gp + B C^-1 gx,  dx = C^-1 (-gx - B^T dp).
-// Each free pose owns its block row of S and adds its terms in point order, the order of the
-// serial loop over points, so the reduced system is the same in every mode. solveCholesky reads
-// only the lower triangle, so a row forms only the blocks left of the diagonal and the diagonal.
+// Schur complement over the points: (A - B C^-1 B^T) dp = -gp + B C^-1 gx, then dx = C^-1 (-gx - B^T dp).
 bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, const NormalEquations &ne,
                 double lambda, std::vector<Vec6> &dp, std::vector<Vec3> &dx, const execution_context &context) {
     const ExecutionMode mode = context.mode();
@@ -179,6 +171,7 @@ bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, co
 
     const Mat3 damp3 = lambda * Mat3::identity();
     const Mat6 damp6 = lambda * Mat6::identity();
+    // Only the lower triangle of S is formed; solveCholesky reads nothing else.
     DenseMatrix S(6 * nFree, 6 * nFree);
     std::vector<double> rhs(6 * nFree, 0.0);
     for (std::size_t i = 0; i < problem.poses.size(); ++i) {
@@ -193,13 +186,15 @@ bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, co
     std::vector<unsigned char> invertible(problem.points.size(), 1U);
     context.parallel_for(problem.points.size(), point_grain,
                          [&ne, &Cinv, &invertible, &damp3](std::size_t begin, std::size_t end) {
-                             for (std::size_t j = begin; j < end; ++j)
-                                 invertible[j] = invert3(ne.C[j] + damp3, Cinv[j]) ? 1U : 0U;
+                             for (std::size_t j = begin; j < end; ++j) {
+                                 const auto inverse = invert3(ne.C[j] + damp3);
+                                 invertible[j] = inverse.has_value() ? 1U : 0U;
+                                 if (inverse) Cinv[j] = *inverse;
+                             }
                          });
     if (std::find(invertible.begin(), invertible.end(), 0U) != invertible.end()) return false;
 
-    // Rows are taken last pose first: later free poses own more blocks, so the long rows start
-    // early and the threads finish together. The order of rows does not change any sum.
+    // Each pose owns its row of S and sums in point order; rows run last pose first so long rows start early.
     const std::size_t poseCount = problem.poses.size();
     context.parallel_for(
         poseCount, pose_grain,
@@ -225,7 +220,11 @@ bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, co
         });
 
     std::vector<double> x;
-    if (nFree > 0 && !solveCholesky(S, rhs, x, context)) return false;
+    if (nFree > 0) {
+        auto solution = solveCholesky(S, rhs, context);
+        if (!solution) return false;
+        x = std::move(*solution);
+    }
     dp.assign(problem.poses.size(), Vec6{});
     for (std::size_t i = 0; i < problem.poses.size(); ++i) {
         if (freeIndex[i] < 0) continue;
@@ -358,7 +357,6 @@ void computeObservationResiduals(const BAProblem &problem, std::vector<Observati
                                  bool withJacobians, const execution_context &context) {
     out.resize(problem.observations.size());
     const ExecutionMode mode = context.mode();
-    // Both grains are even, so SerialSimd pairs never straddle two chunks.
     context.parallel_for(out.size(), withJacobians ? jacobian_grain : residual_grain,
                          [&problem, &out, withJacobians, mode](std::size_t begin, std::size_t end) {
         std::size_t k = begin;
@@ -411,8 +409,7 @@ double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, const 
                 nu *= 2.0;
                 continue;
             }
-            // The step is tried in place: only poses and points change, so only they are kept
-            // for a rejected step (copying the whole problem would also copy the observations).
+            // The step is applied in place; only poses and points are saved for rollback.
             std::vector<Pose> previousPoses = problem.poses;
             std::vector<Vec3> previousPoints = problem.points;
             double predicted = 0.0;
@@ -528,8 +525,7 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context
     result.initialCost = evaluateCost(problem, true, context);
     optimizeBAProblem(problem, map.config.baFirstIterations, true, context);
 
-    // ORB-SLAM 2015 removes first-pass outlier edges permanently, then runs ten more
-    // iterations with the Huber kernels still attached.
+    // ORB-SLAM: drop outlier edges after the first pass, refine again, then erase remaining outliers.
     std::vector<ObservationResidual> residuals;
     computeObservationResiduals(problem, residuals, false, context);
     for (std::size_t k = 0; k < residuals.size(); ++k) {
@@ -540,7 +536,6 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context
     }
     result.finalCost = optimizeBAProblem(problem, map.config.baSecondIterations, true, context);
 
-    // ...and at the end.
     computeObservationResiduals(problem, residuals, false, context);
     std::vector<std::pair<int, int>> outliers;
     for (std::size_t k = 0; k < residuals.size(); ++k) {
@@ -630,9 +625,9 @@ LandmarkRefinement refineLandmark(const Map &map, int landmarkId, ExecutionMode 
             H += w * detail::multiply(JT, r.jacobianPoint, mode);
             g += w * (JT * r.error);
         }
-        Mat3 Hinv;
-        if (!invert3(H, Hinv)) break;
-        const Vec3 step = -(Hinv * g);
+        const auto Hinv = invert3(H);
+        if (!Hinv) break;
+        const Vec3 step = -(*Hinv * g);
         const Vec3 candidate = X + step;
         const double next = cost(candidate);
         if (!(next < current)) break;

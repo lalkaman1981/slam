@@ -18,7 +18,7 @@ void writeTumLine(std::ofstream &out, double timestamp, const Pose &T_cw) {
         << T_wc.t[1] << ' ' << T_wc.t[2] << ' ' << q[0] << ' ' << q[1] << ' ' << q[2] << ' ' << q[3] << '\n';
 }
 
-// Updates the visible / found counters used by the recent-point culling test (Sec. VI-B).
+// Counters for the recent-point culling test (Sec. VI-B).
 void updateTrackingCounters(Map &map, const TrackingResult &tracking) {
     std::set<int> visible, found;
     for (int slot : tracking.visibleLandmarkIds) {
@@ -62,7 +62,7 @@ MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tr
         result.keyframeId = kfId;
         referenceId = kfId;
 
-        // Sec. VI-A: keyframe insertion (observations, new RGB-D points, covisibility, spanning tree).
+        // Sec. VI-A: keyframe insertion.
         result.associated = associateObservations(map, kfId, tracking);
         result.createdFromDepth =
             static_cast<int>(createLandmarks(map, kfId, unmatchedFeatures(map, kfId)).size());

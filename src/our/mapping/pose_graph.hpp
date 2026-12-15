@@ -1,12 +1,5 @@
 #pragma once
 
-// Pose graph optimization over the Essential Graph (ORB-SLAM Sec. VII-D and appendix).
-// ORB-SLAM optimizes Sim(3) for monocular input; with RGB-D the scale is observable and fixed
-// to one, so nodes and edges are SE(3) (as ORB-SLAM2 does for stereo / RGB-D).
-//
-// Edge (i, j) stores the relative pose T_ij = T_iw * T_wj measured when the graph is built.
-// Residual (paper appendix): e_ij = log_SE3(T_ij * T_jw * T_iw^-1), information = identity.
-
 #include <map>
 #include <vector>
 
@@ -15,12 +8,13 @@
 
 namespace slam {
 
+// Essential Graph (ORB-SLAM Sec. VII-D); nodes are SE(3) because RGB-D fixes the scale to one.
 enum class GraphEdgeType { Odometry, Covisibility, Loop };
 
 struct GraphEdge {
     std::size_t from = 0; // node index i
     std::size_t to = 0;   // node index j
-    Pose measurement;     // T_ij
+    Pose measurement;     // T_ij = T_iw * T_wj, measured when the graph is built
     GraphEdgeType type = GraphEdgeType::Odometry;
     Mat6 information = Mat6::identity();
 };
@@ -57,6 +51,7 @@ void addOdometryEdge(PoseGraph &graph, int a, int b, const Pose &relativePose);
 void addCovisibilityEdge(PoseGraph &graph, int a, int b, const Pose &relativePose);
 void addLoopEdge(PoseGraph &graph, int a, int b, const Pose &relativePose);
 
+// e_ij = log_SE3(T_ij * T_jw * T_iw^-1), paper appendix.
 Vec6 computeGraphResidual(const GraphEdge &edge, const std::vector<Pose> &poses);
 // Numerical central differences w.r.t. left increments of both poses.
 EdgeLinearization linearizeEdge(const GraphEdge &edge, const std::vector<Pose> &poses);

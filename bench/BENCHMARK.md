@@ -37,7 +37,7 @@ These differences matter when reading the charts. Accuracy figures come from a c
 | Matching | mutual nearest neighbour, ratio test, orientation-histogram filter | brute-force Hamming with cross-check only | OpenCV returns about 500 matches per pair, ours about 120 to 155. |
 | 3D-3D pose | rigid 6-DOF fit (Horn), at most 500 RANSAC iterations, refit on inliers (person 2) | 12-DOF affine fit with its own iteration rule; the 3x3 part is projected to a rotation | An affine fit needs points that are not coplanar, so the synthetic scene is a three-plane roof. |
 | 3D-2D refinement | Levenberg-Marquardt with Huber weights, at most 10 iterations | Levenberg-Marquardt without a robust kernel, at most 10 iterations | With 10% outlier observations, ours ends within 1 mm of the true pose; OpenCV ends 0.17 m off. |
-| Cholesky | our row-oriented solver (`linalg.cpp`), scalar or two-lane NEON dot products. Parallel factors 32 columns at a time and splits the rows below them over the threads when a chunk gets at least 65,536 multiply-adds; smaller systems stay on one thread | `cv::solve` hands the factorization to LAPACK; on macOS that is Apple's Accelerate | All three solutions agree to about 1e-11. Accelerate is a separately optimized library, so `-O2` does not apply to it. At 1200 unknowns its process user time did not exceed wall time, so it does not appear to use extra threads. |
+| Cholesky | our row-oriented solver (the constexpr template in `cholesky.hpp`, called by `solveCholesky` in `linalg.cpp`), scalar or two-lane NEON dot products. Parallel factors 32 columns at a time and splits the rows below them over the threads when a chunk gets at least 65,536 multiply-adds; smaller systems stay on one thread | `cv::solve` hands the factorization to LAPACK; on macOS that is Apple's Accelerate | All three solutions agree to about 1e-11. Accelerate is a separately optimized library, so `-O2` does not apply to it. At 1200 unknowns its process user time did not exceed wall time, so it does not appear to use extra threads. |
 | Pipeline mapping | `linearizePoseGraph` (ours) + `solveCholesky` | `linearizePoseGraph` (ours) + `cv::solve` | OpenCV has no SLAM mapping; only the linear solver differs. Both chains track all 7 frame pairs within a few centimetres. With 8 frames the system has 42 unknowns, so the parallel variant runs it on one thread. |
 
 In the pipeline chain, ours passes the previous frame's matched points to `trackFrame` as the local map, so refinement runs. The OpenCV chain refines on the RANSAC inliers, the usual practice when there is no robust kernel.
@@ -68,6 +68,8 @@ TUM fr1/desk2: `slam_rgbd`, mapping time from its `Seconds:` line, one run per c
 | `parallel` | 8 | 2.69 | 1.87 |
 
 The previous parallel mode (commit `357dea3`, new threads on every call) took 1.77 s on the synthetic sequence and 3.90 s on desk2 in the same session, so the 8-thread pool is about 1.5 times faster on both. Every parallel run wrote `trajectory.txt` and `map.ply` byte-identical to the serial run (checked with `cmp`).
+
+The C++26 version of person 3's code was compared with `ab55100` on December 12, 2026, with 3 interleaved runs per mode. Its outputs on desk2 and on the synthetic sequence are byte-identical, and its mapping time is within 1% in every mode (desk2 with 8 threads: 2.73 s against 2.75 s). In the lab3 mapping chart, from 360 unknowns up, the geometric mean of the time ratio to `ab55100` is 0.99 (serial), 1.00 (SIMD) and 1.01 (parallel). Single points range from 6% faster to 6% slower. The tables and charts above were not rerun.
 
 Going from 4 to 8 threads saves little. The work that stays serial (map commits, culling, covisibility updates and the triangular substitutions) is the likely limit. Feature extraction (about 17.2 s) and tracking (about 4.9 s) are serial in every mode, so the whole desk2 run goes from about 27.2 s to 25.0 s.
 
@@ -105,7 +107,7 @@ The other benchmarks in `bench/` (`mapping_bench.cpp`, `pose_estimation_bench.cp
 
 ## Requirements
 
-- CMake 3.20 or newer and a compiler with C++23 support.
+- CMake 3.25 or newer and a compiler with C++26 support (Apple clang 21 was used). Persons 1 and 2 are compiled as C++23, person 3 and the benchmark binaries as C++26.
 - Boost.Program_options. On macOS: `brew install boost`.
 - OpenCV 4.11 with `core`, `imgproc`, `imgcodecs`, `flann`, `features2d` and `calib3d`. Without `features2d` and `calib3d` the integration still builds and skips the benchmarks.
 - Python 3 with `numpy` and `matplotlib`.

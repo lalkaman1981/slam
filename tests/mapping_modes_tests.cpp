@@ -95,8 +95,7 @@ BAProblem makeProblem() {
     return p;
 }
 
-// Large enough that every parallel stage of BA splits into several chunks: 6 cameras, 1500
-// points, not every camera sees every point.
+// Large enough for every parallel BA stage to split into chunks: 6 cameras, 1500 points, partial visibility.
 BAProblem makeLargeProblem() {
     BAProblem p;
     constexpr std::size_t poseCount = 6;
@@ -244,11 +243,9 @@ void testBundleAdjustment() {
     }
 }
 
-// Exercise the linear solver through known solutions, including odd SIMD tails
-// and uniformly rescaled systems whose conditioning is unchanged.
+// Known-solution Cholesky checks with odd SIMD tails and uniformly rescaled systems (same conditioning).
 void testCholesky() {
-    // Sizes above one block of columns (32) and with enough rows below it to give several
-    // parallel chunks exercise the blocked parallel factorization.
+    // Sizes above one 32-column block, with enough rows below it for several parallel chunks.
     for (const std::size_t size : {1, 2, 3, 7, 16, 31, 33, 100, 300}) {
         for (const double scale : {1e-100, 1.0, 1e100}) {
             DenseMatrix matrix(size, size);
@@ -264,8 +261,9 @@ void testCholesky() {
             }
             for (const auto mode : {ExecutionMode::Serial, ExecutionMode::SerialSimd}) {
                 const execution_context context(mode);
-                std::vector<double> solution;
-                require(solveCholesky(matrix, rhs, solution, context), "scaled SPD system rejected");
+                const auto result = solveCholesky(matrix, rhs, context);
+                require(result.has_value(), "scaled SPD system rejected");
+                const std::vector<double> &solution = *result;
                 if (mode == ExecutionMode::Serial) serial = solution;
                 for (std::size_t i = 0; i < size; ++i) {
                     close(solution[i], truth[i], 1e-12, "Cholesky known solution");
@@ -274,8 +272,9 @@ void testCholesky() {
             }
             for (const std::size_t threads : parallelThreadCounts) {
                 const execution_context parallel(ExecutionMode::Parallel, threads);
-                std::vector<double> solution;
-                require(solveCholesky(matrix, rhs, solution, parallel), "scaled SPD system rejected (parallel)");
+                const auto result = solveCholesky(matrix, rhs, parallel);
+                require(result.has_value(), "scaled SPD system rejected (parallel)");
+                const std::vector<double> &solution = *result;
                 for (std::size_t i = 0; i < size; ++i)
                     same(solution[i], serial[i], "parallel Cholesky differs from serial");
             }
@@ -283,23 +282,28 @@ void testCholesky() {
     }
     for (const auto mode : {ExecutionMode::Serial, ExecutionMode::SerialSimd, ExecutionMode::Parallel}) {
         const execution_context context(mode);
-        std::vector<double> solution;
-        require(!solveCholesky(DenseMatrix(2, 3), {1.0, 1.0}, solution, context),
+        const auto fails = [&context](const DenseMatrix &a, const std::vector<double> &b, solve_failure_t reason,
+                                      std::size_t index) {
+            const auto result = solveCholesky(a, b, context);
+            return !result.has_value() && result.error() == solve_error_t{reason, index};
+        };
+        require(fails(DenseMatrix(2, 3), {1.0, 1.0}, solve_failure_t::dimension_mismatch, 0),
                 "nonsquare Cholesky input accepted");
-        require(!solveCholesky(DenseMatrix(2, 2), {1.0}, solution, context),
+        require(fails(DenseMatrix(2, 2), {1.0}, solve_failure_t::dimension_mismatch, 0),
                 "mismatched Cholesky RHS accepted");
-        DenseMatrix invalid(2, 2, 1.0);
-        require(!solveCholesky(invalid, {1.0, 1.0}, solution, context), "singular system accepted");
+        DenseMatrix invalid(2, 2);
+        invalid(0, 0) = invalid(0, 1) = invalid(1, 0) = invalid(1, 1) = 1.0;
+        require(fails(invalid, {1.0, 1.0}, solve_failure_t::not_positive_definite, 1), "singular system accepted");
         invalid(0, 1) = invalid(1, 0) = 2.0;
-        require(!solveCholesky(invalid, {1.0, 1.0}, solution, context), "indefinite system accepted");
+        require(fails(invalid, {1.0, 1.0}, solve_failure_t::not_positive_definite, 1), "indefinite system accepted");
         invalid(0, 1) = invalid(1, 0) = 0.0;
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        require(!solveCholesky(invalid, {nan, 1.0}, solution, context), "nonfinite RHS accepted");
+        require(fails(invalid, {nan, 1.0}, solve_failure_t::non_finite_input, 0), "nonfinite RHS accepted");
         invalid(0, 0) = std::numeric_limits<double>::infinity();
-        require(!solveCholesky(invalid, {1.0, 1.0}, solution, context), "infinite diagonal accepted");
+        require(fails(invalid, {1.0, 1.0}, solve_failure_t::non_finite_input, 0), "infinite diagonal accepted");
         invalid(0, 0) = 1.0;
         invalid(1, 0) = nan;
-        require(!solveCholesky(invalid, {1.0, 1.0}, solution, context), "nonfinite matrix accepted");
+        require(fails(invalid, {1.0, 1.0}, solve_failure_t::non_finite_result, 1), "nonfinite matrix accepted");
     }
 }
 
@@ -340,9 +344,7 @@ void testLocalBundleAdjustment() {
         closeMatrix(fixed.landmarks.at(0).position, makeVec3(0, 0, 3), 1e-6,
                     "fixed-camera BA failed to recover point");
 
-        // The fine-scale observation is initially an outlier; three coarse-scale
-        // observations remain inliers and move the point so that it fits all four.
-        // ORB-SLAM's first-pass rejection must persist even when its final fit is good.
+        // The fine-scale observation is a first-pass outlier and must stay rejected after the final fit.
         auto rejected = singleLandmarkMap({2, 2, 2, 0});
         rejected.config.baFirstIterations = 0;
         rejected.config.baSecondIterations = 10;
@@ -558,8 +560,7 @@ template <std::size_t R, std::size_t K, std::size_t C> void checkSimdProduct() {
     closeMatrix(detail::multiply(a, b, ExecutionMode::SerialSimd), a * b, 1e-14, "SIMD matrix product");
 }
 
-// Backend-independent checks of the serial_simd building blocks (run under every
-// SLAM_SIMD_BACKEND): lane order, horizontal sums, every dot-product tail and odd widths.
+// serial_simd building blocks under every SLAM_SIMD_BACKEND: lane order, sums, dot tails, odd widths.
 void testSimdPrimitives() {
     using detail::Double2;
     require(std::string(simdBackendName()).size() > 0, "SIMD backend name");

@@ -14,7 +14,7 @@ namespace {
 
 constexpr double kNumericStep = 1e-6;
 constexpr int kMaxLambdaTries = 10;
-constexpr std::size_t edge_grain = 4; // edges per parallel chunk
+constexpr std::size_t edge_grain = 4;
 
 void addEdge(PoseGraph &graph, int a, int b, const Pose &relativePose, GraphEdgeType type) {
     GraphEdge edge;
@@ -97,8 +97,7 @@ GraphSystem linearizePoseGraph(const PoseGraph &graph, const execution_context &
         Vec6 gi{}, gj{};
         double chi2 = 0.0;
     };
-    // Each edge writes only its own contribution. The dense system is assembled afterwards in
-    // edge order, so every mode and thread count gives the same sums.
+    // Each edge fills its own slot; the dense system is summed afterwards in edge order, so all modes agree.
     std::vector<Contribution> contributions(graph.edges.size());
     context.parallel_for(graph.edges.size(), edge_grain,
                           [&graph, &contributions, mode](std::size_t begin, std::size_t end) {
@@ -153,7 +152,10 @@ bool solveGraphIncrement(const GraphSystem &system, double lambda, std::vector<d
         damped(i, i) += lambda;
         rhs[i] = -system.b[i];
     }
-    return solveCholesky(damped, rhs, delta, context);
+    auto solution = solveCholesky(damped, rhs, context);
+    if (!solution) return false;
+    delta = std::move(*solution);
+    return true;
 }
 
 double poseGraphChi2(const PoseGraph &graph) {

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.25) # cxx_std_26
 project(rgbd_slam LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,6 +58,8 @@ add_library(slam_mapping
     ${MAPPING_DIR}/map_pipeline.cpp)
 target_include_directories(slam_mapping PUBLIC ${MAPPING_DIR})
 target_link_libraries(slam_mapping PUBLIC slam_frontend Threads::Threads)
+# Person 3's code and everything built on it use C++26; slam_frontend (persons 1 and 2) stays C++23.
+target_compile_features(slam_mapping PUBLIC cxx_std_26)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(slam_mapping PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -76,8 +78,12 @@ add_subdirectory(${SLAM_ROOT}/bench ${CMAKE_BINARY_DIR}/pipeline_bench)
 
 include(CTest)
 if(BUILD_TESTING)
-    foreach(test IN ITEMS pose_estimation_tests mapping_adapter_tests mapping_modes_tests slam_pipeline_tests
-                          paper_map_tests paper_loop_tests thread_pool_tests)
+    # Person 2's test needs only the frontend, so it stays C++23 like the code it tests.
+    add_executable(slam_pose_estimation_tests ${SLAM_ROOT}/tests/pose_estimation_tests.cpp)
+    target_link_libraries(slam_pose_estimation_tests PRIVATE slam_frontend)
+    add_test(NAME pose_estimation_tests COMMAND slam_pose_estimation_tests)
+    foreach(test IN ITEMS mapping_adapter_tests mapping_modes_tests slam_pipeline_tests
+                          paper_map_tests paper_loop_tests thread_pool_tests compile_time_tests)
         add_executable(slam_${test} ${SLAM_ROOT}/tests/${test}.cpp)
         target_link_libraries(slam_${test} PRIVATE slam_pipeline)
         add_test(NAME ${test} COMMAND slam_${test})

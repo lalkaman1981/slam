@@ -53,7 +53,9 @@ void benchmarkSolver() {
     for (auto mode : {ExecutionMode::Serial, ExecutionMode::SerialSimd, ExecutionMode::Parallel}) {
         const execution_context context(mode); // threads start here, outside the timed loop
         auto solve = [&matrix, &rhs, &solution, &context] {
-            if (!solveCholesky(matrix, rhs, solution, context)) throw std::runtime_error("SPD solve failed");
+            auto result = solveCholesky(matrix, rhs, context);
+            if (!result) throw std::runtime_error("SPD solve failed");
+            solution = std::move(*result);
         };
         for (int i = 0; i < 3; ++i) solve();
         const auto start = std::chrono::steady_clock::now();

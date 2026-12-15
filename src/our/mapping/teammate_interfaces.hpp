@@ -1,8 +1,6 @@
 #pragma once
 
-// Adapters to persons 1 and 2. Matching, scoring, rigid alignment and RANSAC
-// delegate to their unchanged implementations in src/our. Mapping keeps its
-// compact keyframe storage and explicitly converts pose and feature conventions.
+// Adapters that call persons 1 and 2 unchanged and convert pose and feature conventions.
 
 #include <span>
 #include <vector>
@@ -34,8 +32,7 @@ LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candida
                                       const std::vector<Match> &matches, const CameraIntrinsics &camera,
                                       ExecutionMode mode);
 
-// Loop hypotheses use existing map points expressed in each keyframe's camera.
-// This keeps triangulated points usable even when their image depth sample is absent.
+// Uses map points in each keyframe's camera frame, so triangulated points work without a depth sample.
 LoopGeometryResult verifyLoopGeometry(std::span<const Vec3> currentPoints,
                                       std::span<const Vec3> candidatePoints, ExecutionMode mode);
 

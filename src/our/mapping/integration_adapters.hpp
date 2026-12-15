@@ -5,8 +5,7 @@
 
 namespace slam {
 
-// Mapping keeps compact, image-independent keyframes. Tracking owns images and uses
-// level-local integer pixels and angles in radians; mapping uses level-0 pixels and degrees.
+// Mapping stores level-0 pixels and degrees; tracking uses level-local integer pixels and radians.
 Descriptor toMappingDescriptor(const brief_desc_t &descriptor);
 brief_desc_t toTrackingDescriptor(const Descriptor &descriptor);
 std::vector<ORB_Descriptor> toTrackingFeatures(const Frame &frame);

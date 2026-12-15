@@ -1,4 +1,5 @@
 #include "integration_adapters.hpp"
+#include "map.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -6,6 +7,8 @@
 #include <stdexcept>
 
 namespace slam {
+
+static_assert(pyramid_scale == PYRAMID_SCALE, "map.hpp pyramid_scale differs from feature_extractor.hpp");
 
 Descriptor toMappingDescriptor(const brief_desc_t &descriptor) {
     static_assert(sizeof(brief_desc_t) == sizeof(Descriptor));
@@ -27,7 +30,8 @@ std::vector<ORB_Descriptor> toTrackingFeatures(const Frame &frame) {
     features.reserve(frame.keypoints.size());
     for (std::size_t i = 0; i < frame.keypoints.size(); ++i) {
         const Keypoint &point = frame.keypoints[i];
-        const double scale = std::pow(1.3, point.octave);
+        // std::pow matches person 2's conversion; it differs from repeated multiplication from level 3 up.
+        const double scale = std::pow(PYRAMID_SCALE, point.octave);
         Candidate candidate{
             point.response,
             {static_cast<int>(std::lround(point.u / scale)), static_cast<int>(std::lround(point.v / scale))},
@@ -49,9 +53,8 @@ Frame toMappingFrame(const ::Frame &frame, int id, double timestamp, const Camer
     result.descriptors.reserve(frame.features.size());
     result.depths.reserve(frame.features.size());
     for (const ORB_Descriptor &feature : frame.features) {
-        // Depth is sampled at rounded pixels; bundle adjustment retains the subpixel
-        // location, matching person 2's buildMapObservations.
-        const double scale = std::pow(1.3, feature.candidate.level);
+        // Depth uses rounded pixels; keypoints stay subpixel, as in person 2's buildMapObservations.
+        const double scale = std::pow(PYRAMID_SCALE, feature.candidate.level);
         const auto [u, v] = ::scale_coords(feature.candidate.coords, scale);
         result.keypoints.push_back(
             {static_cast<float>(feature.candidate.coords.first * scale),

@@ -8,10 +8,7 @@
 #include <opencv2/features2d.hpp>
 #endif
 
-// mapping step of both chains: one Gauss-Newton step of the pose graph over the sequence
-// (odometry edges, first pose fixed). The linearization is ours in both chains; the variants
-// differ in the linear solver only, because OpenCV has no SLAM mapping. In the parallel variant
-// only this mapping step runs on several threads; features and pose stay serial.
+// Mapping step of both chains: one Gauss-Newton pose-graph step with our linearization; the solvers differ.
 slam::GraphSystem pose_graph_system(const std::vector<cv::Affine3d>& T_cw, const slam::execution_context& context) {
     slam::PoseGraph graph;
     for (size_t k = 0; k < T_cw.size(); ++k)
@@ -24,8 +21,7 @@ slam::GraphSystem pose_graph_system(const std::vector<cv::Affine3d>& T_cw, const
     return slam::linearizePoseGraph(graph, context);
 }
 
-// a synthetic RGB-D sequence; measures the whole chain: features, matching and pose for every
-// frame against the previous one, then the mapping solve over all poses
+// Whole chain on a synthetic RGB-D sequence: per-frame features, matching and pose, then the mapping solve.
 long long run(const std::string& path) {
     const auto sequence = read_sequence(path);
     const auto& K = sequence.K;
@@ -87,9 +83,8 @@ long long run(const std::string& path) {
 #else
     std::vector<cv::Point3d> map_points;
     orb_matches_t map_matches;
-    std::vector<double> delta;
     size_t tracked = 0;
-    const slam::execution_context context(bench_mode);
+    const slam::execution_context context(bench_mode); // parallel mode threads only the mapping step
 
     auto start_time = get_current_time_fenced();
     ::Frame previous{extractFeatures(sequence.gray[0], 1000), sequence.depth[0]};
@@ -111,11 +106,11 @@ long long run(const std::string& path) {
     const auto system = pose_graph_system(T_cw, context);
     std::vector<double> rhs(system.b.size());
     for (size_t i = 0; i < rhs.size(); ++i) rhs[i] = -system.b[i];
-    const bool solved = slam::solveCholesky(system.H, rhs, delta, context);
+    const auto delta = slam::solveCholesky(system.H, rhs, context);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 
-    sink = sink + static_cast<long long>(tracked) + (solved ? micro(delta[0]) : -1);
+    sink = sink + static_cast<long long>(tracked) + (delta ? micro((*delta)[0]) : -1);
 #endif
     return to_ns(total_time);
 }
