@@ -4,6 +4,7 @@
 // Results must be written to pre-indexed slots by the task, which keeps the output
 // independent of scheduling.
 #include <atomic>
+#include "profiling.hpp"
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
@@ -36,6 +37,7 @@ public:
 
     // Calls fn(i) for i in [0, n). Tasks are handed out one at a time (dynamic schedule).
     void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) {
+        ZoneScopedN("extract pool: parallel_for");
         if (n == 0) return;
         if (total_ == 1 || n == 1) {
             for (std::size_t i = 0; i < n; ++i) fn(i);
@@ -52,6 +54,7 @@ public:
         }
         wake_.notify_all();
         run_tasks();
+        ZoneNamedN(wait_zone, "extract pool: wait for workers", true);  // caller idle = load imbalance
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return pending_ == 0; });
         job_ = nullptr;
@@ -60,6 +63,7 @@ public:
 
 private:
     void run_tasks() {
+        ZoneScopedN("extract pool: tasks");
         for (;;) {
             const std::size_t i = next_.fetch_add(1);
             if (i >= count_) break;
@@ -73,10 +77,11 @@ private:
     }
 
     void worker_loop() {
+        SLAM_THREAD_NAME("extract worker");
         std::size_t seen = 0;
         for (;;) {
             std::unique_lock<std::mutex> lock(mutex_);
-            wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
+            wake_.wait(lock, [&] { return stop_ || generation_ != seen; });  // idle: no zone, shows as a gap
             if (stop_) return;
             seen = generation_;
             lock.unlock();

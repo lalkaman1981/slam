@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "thread_pool.hpp"
+#include "profiling.hpp"
 
 namespace slam {
 
@@ -42,6 +43,7 @@ thread_pool::~thread_pool() {
 std::size_t thread_pool::worker_count() const noexcept { return threads_m.size(); }
 
 void thread_pool::worker_thread() {
+    SLAM_THREAD_NAME("map worker");
     for (;;) {
         std::packaged_task<void()> task;
         {

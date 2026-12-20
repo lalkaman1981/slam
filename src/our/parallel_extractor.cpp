@@ -59,6 +59,7 @@ ParallelExtractor::~ParallelExtractor() = default;
 
 std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, const OrbParams& params,
                                                        StageTimes* times) {
+    ZoneScopedN("ParallelExtractor::extract");
     if (gray.empty() || gray.type() != CV_8UC1)
         throw std::invalid_argument("gray must be a non-empty CV_8UC1 image");
     if (params.levels < 1) throw std::invalid_argument("levels must be bigger than 0");
@@ -66,7 +67,10 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
 
     const bool simd = options_.simd;
     ThreadPool& pool = *pool_;
-    auto run = [&](std::size_t n, const std::function<void(std::size_t)>& fn) { pool.parallel_for(n, fn); };
+    auto run = [&](const char* stage, std::size_t n, const std::function<void(std::size_t)>& fn) {
+        ZoneTransientN(stage_zone, stage, true);  // transient: the name is a runtime string
+        pool.parallel_for(n, fn);
+    };
     StageTimes t;
     Stopwatch watch;
 
@@ -79,7 +83,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     }
     pyramid_t pyramid(level_count);
     pyramid[0] = gray;
-    run(static_cast<std::size_t>(level_count - 1), [&](std::size_t i) {
+    run("extract: pyramid", static_cast<std::size_t>(level_count - 1), [&](std::size_t i) {
         const int level = static_cast<int>(i) + 1;
         const double s = 1.0 / std::pow(params.scale, level);
         const cv::Size size(static_cast<int>(std::lround(gray.cols * s)), static_cast<int>(std::lround(gray.rows * s)));
@@ -93,7 +97,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
         for (auto [y0, y1] : split_rows(PATCH_BORDER, pyramid[l].rows - PATCH_BORDER, kFastBandRows))
             fast_bands.push_back({l, y0, y1});
     std::vector<level_corner_t> parts(fast_bands.size());
-    run(fast_bands.size(), [&](std::size_t i) {
+    run("extract: FAST", fast_bands.size(), [&](std::size_t i) {
         const Band& b = fast_bands[i];
         fast_scan(pyramid[b.level], b.y0, b.y1, params.fast_threshold, params.fast_arc, simd, parts[i]);
     });
@@ -112,7 +116,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
         iy[l].create(pyramid[l].size(), CV_16SC1);
         for (auto [y0, y1] : split_rows(1, pyramid[l].rows - 1, kSobelBandRows)) sobel_bands.push_back({l, y0, y1});
     }
-    run(sobel_bands.size(), [&](std::size_t i) {
+    run("extract: Sobel", sobel_bands.size(), [&](std::size_t i) {
         const Band& b = sobel_bands[i];
         sobel_rows(pyramid[b.level], b.y0, b.y1, ix[b.level], iy[b.level], simd);
     });
@@ -127,7 +131,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
         for (std::size_t b = 0; b < corners[l].size(); b += kHarrisChunk)
             harris_chunks.push_back({l, b, std::min(b + kHarrisChunk, corners[l].size())});
     }
-    run(harris_chunks.size(), [&](std::size_t i) {
+    run("extract: Harris", harris_chunks.size(), [&](std::size_t i) {
         const Chunk& c = harris_chunks[i];
         harris_scores(ix[c.level], iy[c.level], corners[c.level], c.begin, c.end, params.harris_radius,
                       params.harris_k, scores[c.level].data(), simd);
@@ -137,7 +141,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     // 4. Selection: top-k per level in parallel, then the grid filter (sequential, order matters).
     const float scale_f = static_cast<float>(params.scale);
     std::vector<std::vector<Candidate>> per_level(level_count);
-    run(static_cast<std::size_t>(level_count), [&](std::size_t li) {
+    run("extract: top-k", static_cast<std::size_t>(level_count), [&](std::size_t li) {
         const int l = static_cast<int>(li);
         const auto& sc = scores[l];
         const std::size_t n = std::min(sc.size(), static_cast<std::size_t>(std::max(0, scale_k(l, params.top_k, level_count, scale_f))));
@@ -150,12 +154,16 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     });
     std::vector<Candidate> all;
     for (auto& v : per_level) all.insert(all.end(), v.begin(), v.end());
-    const std::vector<Candidate> candidates = select_keypoints_by_grid(all, params.grid_side, params.max_in_cell, scale_f);
+    std::vector<Candidate> candidates;
+    {
+        ZoneScopedN("extract: grid filter (sequential)");
+        candidates = select_keypoints_by_grid(all, params.grid_side, params.max_in_cell, scale_f);
+    }
     t.select = watch.lap();
 
     // 5. Orientation
     std::vector<float> orientations(candidates.size());
-    run((candidates.size() + kOrientChunk - 1) / kOrientChunk, [&](std::size_t c) {
+    run("extract: orientation", (candidates.size() + kOrientChunk - 1) / kOrientChunk, [&](std::size_t c) {
         const std::size_t end = std::min((c + 1) * kOrientChunk, candidates.size());
         for (std::size_t i = c * kOrientChunk; i < end; ++i) {
             const Candidate& cand = candidates[i];
@@ -168,7 +176,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     //    not bit-identical when applied to image tiles (differences of +-1 grey level appear),
     //    and smoothing is only about 2 % of the time.
     pyramid_t smoothed(level_count);
-    run(static_cast<std::size_t>(level_count), [&](std::size_t l) {
+    run("extract: blur", static_cast<std::size_t>(level_count), [&](std::size_t l) {
         cv::GaussianBlur(pyramid[l], smoothed[l], cv::Size(params.blur_ksize, params.blur_ksize), params.blur_sigma);
     });
     t.blur = watch.lap();
@@ -178,7 +186,7 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     offsets.reserve(level_count);
     for (int l = 0; l < level_count; ++l) offsets.push_back(make_brief_offsets(static_cast<int>(smoothed[l].step[0])));
     std::vector<ORB_Descriptor> result(candidates.size());
-    run((candidates.size() + kBriefChunk - 1) / kBriefChunk, [&](std::size_t c) {
+    run("extract: BRIEF", (candidates.size() + kBriefChunk - 1) / kBriefChunk, [&](std::size_t c) {
         const std::size_t end = std::min((c + 1) * kBriefChunk, candidates.size());
         for (std::size_t i = c * kBriefChunk; i < end; ++i) {
             const Candidate& cand = candidates[i];

@@ -1,4 +1,5 @@
 #include "pose_estimation.hpp"
+#include "profiling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,12 +11,14 @@
 
 // A(B(p)) = Ra (Rb p + tb) + ta
 cv::Affine3d composePose(const cv::Affine3d& A, const cv::Affine3d& B) {
+	ZoneScopedN("composePose");
 	const cv::Matx33d Ra = A.rotation();
 	return {Ra * B.rotation(), Ra * B.translation() + A.translation()};
 }
 
 // q = R p + t  =>  p = R^T q - R^T t
 cv::Affine3d inversePose(const cv::Affine3d& T) {
+	ZoneScopedN("inversePose");
 	const cv::Matx33d Rt = T.rotation().t();
 	return {Rt, -(Rt * T.translation())};
 }
@@ -43,6 +46,7 @@ static double cosCoefficient(double theta) {
 
 // R = I + a [phi]x + b [phi]x^2,  V = I + b [phi]x + c [phi]x^2,  t = V rho
 cv::Affine3d expSE3(const cv::Vec6d& xi) {
+	ZoneScopedN("expSE3");
 	const cv::Vec3d rho(xi[0], xi[1], xi[2]);
 	const cv::Vec3d phi(xi[3], xi[4], xi[5]);
 	const double theta = cv::norm(phi);
@@ -61,6 +65,7 @@ cv::Affine3d expSE3(const cv::Vec6d& xi) {
 
 // phi = theta * axis,  theta = atan2(sin, cos)
 static cv::Vec3d logRotation(const cv::Matx33d& R) {
+	ZoneScopedN("logRotation");
 	const cv::Vec3d w(R(2,1) - R(1,2), R(0,2) - R(2,0), R(1,0) - R(0,1));  // 2 sin(theta) axis
 	const double sinTheta = cv::norm(w) / 2.0;
 	const double cosTheta = (R(0,0) + R(1,1) + R(2,2) - 1.0) / 2.0;
@@ -80,6 +85,7 @@ static cv::Vec3d logRotation(const cv::Matx33d& R) {
 
 // rho = V^-1 t,  V^-1 = I - [phi]x / 2 + d [phi]x^2,  d = (1 - a / (2b)) / theta^2
 cv::Vec6d logSE3(const cv::Affine3d& T) {
+	ZoneScopedN("logSE3");
 	const cv::Vec3d phi = logRotation(T.rotation());
 	const double theta = cv::norm(phi);
 
@@ -153,6 +159,7 @@ static cv::Point levelZeroPixel(const Candidate& c, double scale_factor=DEFAULT_
 std::vector<PointPair3D> build3DCorrespondences(const Frame& a, const Frame& b,
 	const orb_matches_t& matches, const cv::Matx33d& K)
 {
+	ZoneScopedN("build3DCorrespondences");
 	std::vector<PointPair3D> pairs;
 	pairs.reserve(matches.size());
 	for (const auto& [i, j] : matches) {
@@ -188,6 +195,7 @@ static cv::Matx33d quaternionToRotation(double w, double x, double y, double z) 
 
 // Horn: N (4x4) from S = sum a' b'^T, q = eigenvector of the largest eigenvalue, t = cb - R ca
 std::optional<cv::Affine3d> estimateRigidTransform(std::span<const PointPair3D> pairs) {
+	ZoneScopedN("estimateRigidTransform");
 	if (pairs.size() < 3) return std::nullopt;
 
 	cv::Point3d ca, cb;
@@ -237,6 +245,7 @@ Sample sampleRansacHypothesis(uint64_t seed, int iteration, size_t numPairs) {
 
 // errors[i] = |R a_i + t - b_i|
 std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, const cv::Affine3d& T_ba) {
+	ZoneScopedN("computeAlignmentErrors");
 	const cv::Matx33d R = T_ba.rotation();
 	const cv::Vec3d t = T_ba.translation();
 	std::vector<double> errors;
@@ -248,6 +257,7 @@ std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, c
 
 // mask[i] = errors[i] <= threshold
 InlierMask selectInliers(std::span<const double> errors, double threshold) {
+	ZoneScopedN("selectInliers");
 	InlierMask mask;
 	mask.reserve(errors.size());
 	for (const double e : errors) mask.push_back(e <= threshold);
@@ -272,6 +282,7 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 	int maxIterations,
 	double confidence,
 	uint64_t seed) {
+	ZoneScopedN("estimatePoseRansac");
 	if (pairs.size() < 3) return std::nullopt;
 
 	std::optional<RansacResult> best;
@@ -307,6 +318,7 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 // (frame idx i -> map idx j): {mapPoints[j], coords * 1.3^level, 1.3^(-2 level)}; sorted by i
 std::vector<MapObservation> buildMapObservations(const Frame& frame,
 	std::span<const cv::Point3d> mapPoints, const orb_matches_t& mapMatches) {
+	ZoneScopedN("buildMapObservations");
 	std::vector<std::pair<size_t, size_t>> matches(mapMatches.begin(), mapMatches.end());
 	std::ranges::sort(matches);  // unordered_map order is unspecified; fixed order keeps sums reproducible
 	std::vector<MapObservation> observations;
@@ -329,6 +341,7 @@ static cv::Vec3d toCamera(const cv::Point3d& pointWorld, const cv::Matx33d& R, c
 // r_i = project(T_cw P_i) - uv_i; NaN if the point is behind the camera
 std::vector<cv::Point2d> computeReprojectionResiduals(std::span<const MapObservation> observations,
 	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("computeReprojectionResiduals");
 	constexpr double nan = std::numeric_limits<double>::quiet_NaN();
 	const cv::Matx33d R = T_cw.rotation();
 	const cv::Vec3d t = T_cw.translation();
@@ -345,6 +358,7 @@ std::vector<cv::Point2d> computeReprojectionResiduals(std::span<const MapObserva
 // J_i = d project/d pc * [I | -[pc]x], pc = T_cw P_i
 std::vector<Jacobian26> computePoseJacobians(std::span<const MapObservation> observations,
 	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("computePoseJacobians");
 	const double fx = K(0, 0), s = K(0, 1), fy = K(1, 1);
 	const cv::Matx33d R = T_cw.rotation();
 	const cv::Vec3d t = T_cw.translation();
@@ -374,6 +388,7 @@ static double huberCost(double e) {
 // H = sum w info J^T J, b = -sum w info J^T r; e = sqrt(info) |r|, w = min(1, HUBER_DELTA / e); skips NaN r
 PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 	std::span<const Jacobian26> jacobians, std::span<const MapObservation> observations) {
+	ZoneScopedN("accumulatePoseSystem");
 	PoseSystem system{cv::Matx66d::zeros(), cv::Vec6d::zeros()};
 	for (size_t i = 0; i < residuals.size(); ++i) {
 		const cv::Vec2d r(residuals[i].x, residuals[i].y);
@@ -392,6 +407,7 @@ PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0
 std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6d& b, double lambda) {
+	ZoneScopedN("solvePoseIncrement");
 	cv::Matx66d A = H;
 	double maxDiag = 0.0;
 	for (int i = 0; i < 6; ++i) {
@@ -445,6 +461,7 @@ static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> o
 // repeat: residuals, jacobians, H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
 std::optional<RefineResult> refinePose(std::span<const MapObservation> observations,
 	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, int maxIterations) {
+	ZoneScopedN("refinePose");
 	cv::Affine3d T = initialT_cw;
 	PoseSystem system = systemAt(observations, T, K);
 	if (system.numValid < 3) return std::nullopt;  // 6 dof need at least 3 points
@@ -488,6 +505,7 @@ static orb_matches_t inlierMatches(std::span<const PointPair3D> pairs, const Inl
 TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Affine3d& referenceT_rw,
 	const orb_matches_t& matches, std::span<const cv::Point3d> mapPoints,
 	const orb_matches_t& mapMatches, const cv::Matx33d& K) {
+	ZoneScopedN("trackFrame");
 	const auto pairs = build3DCorrespondences(reference, frame, matches, K);
 	const auto ransac = estimatePoseRansac(pairs);
 	if (!ransac) return {};
@@ -502,12 +520,14 @@ TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Aff
 // T_ba = candidate -> current, nullopt if rejected
 std::optional<RansacResult> verifyLoopGeometry(const Frame& current, const Frame& candidate,
 	const orb_matches_t& matches, const cv::Matx33d& K) {
+	ZoneScopedN("verifyLoopGeometry");
 	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K));
 }
 
 // Candidate with the most verified inliers: T_cw = T_ck T_kw; LOST if none passes
 TrackResult relocalizeFrame(const Frame& frame,
 	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K) {
+	ZoneScopedN("relocalizeFrame");
 	TrackResult best;
 	size_t bestInliers = 0;
 	for (const auto& c : candidates) {

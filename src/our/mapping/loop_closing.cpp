@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "loop_closing.hpp"
+#include "profiling.hpp"
 #include "bundle_adjustment.hpp"
 #include "execution.hpp"
 
@@ -222,6 +223,7 @@ int refineLoopTransform(const Map &map, int keyframeId, int candidateId, std::ve
 }
 
 std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_context &context) {
+    ZoneScoped;
     const MapConfig &cfg = map.config;
     if (keyframeId < map.lastLoopKeyframeId + cfg.keyframesBetweenLoops) return {};
     const Keyframe &kf = map.keyframes.at(keyframeId);
@@ -316,6 +318,7 @@ std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_co
 }
 
 LoopGeometry computeLoopGeometry(const Map &map, int keyframeId, int candidateId, const execution_context &context) {
+    ZoneScoped;
     const ExecutionMode mode = context.mode();
     LoopGeometry result;
     result.candidateKeyframeId = candidateId;
@@ -413,6 +416,7 @@ bool confirmLoopCandidate(const Map &map, int keyframeId, const LoopGeometry &ge
 PoseGraph buildEssentialGraph(const Map &map, int currentId, int loopId,
                               const std::map<int, Pose> &nonCorrected, const std::map<int, Pose> &corrected,
                               const std::map<int, std::set<int>> &loopConnections) {
+    ZoneScoped;
     PoseGraph graph;
     for (const auto &[id, kf] : map.keyframes) {
         if (kf.bad) continue;
@@ -488,6 +492,7 @@ void applyMapCorrection(Map &map, const std::map<int, Pose> &oldPoses, const std
 
 LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geometry,
                               const execution_context &context) {
+    ZoneScoped;
     LoopClosureResult result;
     result.detected = true;
     result.loopKeyframeId = geometry.candidateKeyframeId;
@@ -593,6 +598,7 @@ LoopClosureResult correctLoop(Map &map, int keyframeId, const LoopGeometry &geom
 }
 
 LoopClosureResult runLoopClosing(Map &map, int keyframeId, const execution_context &context) {
+    ZoneScoped;
     LoopClosureResult result;
     const std::vector<int> candidates = findLoopCandidates(map, keyframeId, context);
     result.candidates = static_cast<int>(candidates.size());

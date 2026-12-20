@@ -15,6 +15,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "parallel_extractor.hpp"
+#include "profiling.hpp"
 
 namespace {
 
@@ -379,6 +380,8 @@ SharedExtractor& shared_extractor(bool simd, unsigned threads) {
 }  // namespace
 
 std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, const OrbParams& params) {
+
+    ZoneScopedN("extractFeatures");
     unsigned threads = params.threads > 0 ? static_cast<unsigned>(params.threads) : std::thread::hardware_concurrency();
     if (threads == 0) threads = 1;
     if (threads == 1 && !params.use_simd) return extractFeaturesReference(gray, params);
@@ -438,6 +441,8 @@ orb_matches_t get_matches(
     const std::vector<ORB_Descriptor>& orb_descriptors_key,
     int dist_thrs,
     double alpha) {
+    ZoneScopedN("get_matches");
+
     orb_matches_t orb_matches;
     orb_matches.reserve(orb_descriptors_query.size());
     for (size_t q = 0; q < orb_descriptors_query.size(); ++q) {
@@ -522,6 +527,7 @@ orb_matches_t match_frames(
     const std::vector<ORB_Descriptor>& features2,
     const MatchParams& params) {
 
+    ZoneScopedN("match_frames");
     orb_matches_t matches12 = get_matches(features1, features2, params.dist_thrs, params.alpha);
     orb_matches_t matches21 = get_matches(features2, features1, params.dist_thrs, params.alpha);
 
@@ -554,6 +560,7 @@ orb_matches_t match_frames(
 double score_keyframe_similarity(
     const std::vector<ORB_Descriptor>& a,
     const std::vector<ORB_Descriptor>& b) {
+    ZoneScopedN("score_keyframe_similarity");
 
     if (a.empty() || b.empty()) return 0.0;
     const orb_matches_t mutual = match_frames(a, b);

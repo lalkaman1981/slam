@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "execution_mode.hpp"
+#include "profiling.hpp"
 #include "thread_pool.hpp"
 
 namespace slam {
@@ -75,6 +76,7 @@ class execution_context {
 
 template <range_function Function>
 void execution_context::parallel_for(std::size_t count, std::size_t grain, Function function) const {
+    ZoneScopedN("map pool: parallel_for");
     if (count == 0U) {
         return;
     }
@@ -90,6 +92,7 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
     Function *const work = &function;
     // Late helpers find no chunk left and never touch `work`, so it is unused after this call returns.
     auto run_chunks = [state, work, chunk, chunks, count]() {
+        ZoneScopedN("map pool: chunks");
         for (;;) {
             const std::size_t k = state->next_chunk.value.fetch_add(1U);
             if (k >= chunks) {
@@ -115,6 +118,7 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
     }
     run_chunks();
     {
+        ZoneScopedN("map pool: wait for workers");  // caller idle = load imbalance
         std::unique_lock<std::mutex> lock(state->finished_mutex);
         state->all_finished.wait(lock, [state, chunks]() { return state->finished_chunk.value.load() == chunks; });
     } // release finished_mutex

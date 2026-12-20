@@ -18,10 +18,12 @@ set(BENCH_OPTIMIZATION -O2)
 # stay C++23; person 3 (mapping) and the benchmark binaries use C++26.
 add_library(bench_frontend STATIC
         ${SLAM_ROOT}/src/our/feature_extractor.cpp
+        ${SLAM_ROOT}/src/our/kernels.cpp
+        ${SLAM_ROOT}/src/our/parallel_extractor.cpp
         ${SLAM_ROOT}/src/our/processor.cpp
         ${SLAM_ROOT}/src/our/pose_estimation.cpp)
 target_include_directories(bench_frontend PUBLIC ${SLAM_ROOT}/src/our ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(bench_frontend PUBLIC ${OpenCV_LIBS})
+target_link_libraries(bench_frontend PUBLIC ${OpenCV_LIBS} Threads::Threads)
 target_compile_options(bench_frontend PRIVATE ${BENCH_OPTIMIZATION})
 
 set(BENCH_MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)

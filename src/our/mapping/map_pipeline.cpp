@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "map_pipeline.hpp"
+#include "profiling.hpp"
 
 #include <fstream>
 #include <iomanip>
@@ -41,6 +42,7 @@ void updateTrackingCounters(Map &map, const TrackingResult &tracking) {
 
 MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking,
                           const execution_context &context) {
+    ZoneScoped;
     MapUpdateResult result;
     if (map.keyframes.empty()) {
         result.keyframeId = initializeMap(map, frame);

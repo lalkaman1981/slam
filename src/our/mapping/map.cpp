@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "map.hpp"
+#include "profiling.hpp"
 #include "execution.hpp"
 
 #include <algorithm>
@@ -497,6 +498,7 @@ std::vector<int> unmatchedFeatures(const Map &map, int keyframeId) {
 }
 
 int initializeMap(Map &map, const Frame &firstFrame) {
+    ZoneScoped;
     if (!map.keyframes.empty()) throw std::logic_error("initializeMap: map is already initialized");
     const auto validDepth =
         std::count_if(firstFrame.depths.begin(), firstFrame.depths.end(), [](float d) { return d > 0.0f; });
@@ -559,6 +561,7 @@ bool shouldInsertKeyframe(const Frame &frame, const TrackingResult &tracking, co
 }
 
 int insertKeyframe(Map &map, const Frame &frame, const Pose &T_cw) {
+    ZoneScoped;
     const int id = map.nextKeyframeId++;
     Keyframe kf;
     kf.id = id;
@@ -576,6 +579,7 @@ int insertKeyframe(Map &map, const Frame &frame, const Pose &T_cw) {
 }
 
 LocalMap selectLocalMap(const Map &map, const std::vector<int> &trackedLandmarkIds) {
+    ZoneScoped;
     // Sec. V-D: K1 shares points with the frame, K2 are neighbours of K1 in the covisibility graph.
     LocalMap local;
     std::map<int, int> counter;
@@ -628,6 +632,7 @@ LocalMap selectLocalMap(const Map &map, const std::vector<int> &trackedLandmarkI
 std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap &localMap,
                                                   const Pose &predictedPose, const CameraIntrinsics &camera,
                                                   const execution_context &context) {
+    ZoneScoped;
     const ExecutionMode mode = context.mode();
     std::vector<int> ids;
     std::vector<Vec3> positions;
@@ -687,6 +692,7 @@ std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap
 }
 
 int associateObservations(Map &map, int keyframeId, const TrackingResult &tracking) {
+    ZoneScoped;
     Keyframe &kf = map.keyframes.at(keyframeId);
     const std::size_t n = std::min(tracking.landmarkIds.size(), kf.landmarkIds.size());
     int associated = 0;
@@ -702,6 +708,7 @@ int associateObservations(Map &map, int keyframeId, const TrackingResult &tracki
 }
 
 std::vector<int> createLandmarks(Map &map, int keyframeId, const std::vector<int> &unmatched) {
+    ZoneScoped;
     // ORB-SLAM2 RGB-D: closest depths first, past the close threshold until enough new points exist.
     const Keyframe &kf = map.keyframes.at(keyframeId);
     const std::set<int> candidates(unmatched.begin(), unmatched.end());
@@ -761,6 +768,7 @@ void chooseRepresentativeDescriptor(Map &map, int landmarkId) {
 }
 
 int cullLandmarks(Map &map, int currentKeyframeId) {
+    ZoneScoped;
     // Sec. VI-B: in its first three keyframes a point needs >25% found/visible, and three observers after one.
     const MapConfig &cfg = map.config;
     int culled = 0;
@@ -784,6 +792,7 @@ int cullLandmarks(Map &map, int currentKeyframeId) {
 }
 
 void updateCovisibility(Map &map, int keyframeId) {
+    ZoneScoped;
     Keyframe &kf = map.keyframes.at(keyframeId);
     std::map<int, int> counter;
     for (int slot : kf.landmarkIds) {
@@ -816,6 +825,7 @@ void updateCovisibility(Map &map, int keyframeId) {
 }
 
 int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &context) {
+    ZoneScoped;
     // Sec. VI-C: neighbours run in order, and points are created in pair order, so IDs match in every mode.
     const MapConfig &cfg = map.config;
     const std::vector<int> neighbors =
@@ -860,6 +870,7 @@ int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &c
 int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &landmarkIds,
                               double radiusFactor, bool checkReprojection, bool preferIncoming,
                               const execution_context &context) {
+    ZoneScoped;
     // Parallel search, serial apply in slot order; slots changed earlier in this pass are searched again.
     std::vector<fusion_match_t> matches(landmarkIds.size());
     {
@@ -906,6 +917,7 @@ int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &
 int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_cw,
                        const std::vector<int> &landmarkIds, std::vector<int> &matchedLandmarks,
                        double radiusFactor) {
+    ZoneScoped;
     const CameraIntrinsics &cam = map.camera;
     const Vec3 Ow = cameraCenter(T_cw);
     std::set<int> alreadyMatched;
@@ -947,6 +959,7 @@ int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_c
 }
 
 int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &context) {
+    ZoneScoped;
     // Sec. VI-C: fuse points both ways between the keyframe and its neighbours (ORB-SLAM SearchInNeighbors).
     const MapConfig &cfg = map.config;
     std::vector<int> targets;
@@ -998,6 +1011,7 @@ int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &
 }
 
 int cullKeyframes(Map &map, int currentKeyframeId) {
+    ZoneScoped;
     // Sec. VI-E: discard keyframes whose points are 90% seen by three others at the same or finer scale.
     const MapConfig &cfg = map.config;
     int culled = 0;

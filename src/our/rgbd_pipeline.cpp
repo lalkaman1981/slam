@@ -1,5 +1,6 @@
 #include "rgbd_pipeline.hpp"
 #include "processor.hpp"
+#include "profiling.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +47,7 @@ Pose RgbdPipeline::recordedPose(size_t index) const {
 
 TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &initialPose,
                                           const std::vector<int> &seedIds, bool relocalized) {
+    ZoneScopedN("associateMap");
     TrackingResult tracking;
     tracking.ok = true; // incoming pose has already passed upstream depth RANSAC
     tracking.T_cw = initialPose;
@@ -115,6 +117,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
 }
 
 PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth, double timestamp) {
+    ZoneScopedN("frame");
     if (image.empty() || image.depth() != CV_8U ||
         (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) ||
         depth.type() != CV_16UC1 || image.size() != depth.size() || image.cols != map_.camera.width ||
@@ -126,13 +129,17 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
     lastTimestamp_ = timestamp;
     PipelineResult result;
     auto start = Clock::now();
-    ::Frame frame{::extractFeatures(::prepare_image(image), config_.maxFeatures), depth.clone()};
+    ::Frame frame = [&] {
+        ZoneScopedN("stage: extract");
+        return ::Frame{::extractFeatures(::prepare_image(image), config_.maxFeatures), depth.clone()};
+    }();
     result.features = frame.features.size();
     const auto mapped = toMappingFrame(frame, nextFrameId_++, timestamp, map_.camera);
     result.featureSeconds = secondsSince(start);
 
     TrackingResult tracking;
     if (!map_.keyframes.empty()) {
+        ZoneScopedN("stage: track");
         start = Clock::now();
         TrackResult pose;
         std::vector<int> seedIds(frame.features.size(), -1);
@@ -146,6 +153,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
             }
         }
         if (pose.status == TrackingStatus::LOST) {
+            ZoneScopedN("relocalize");
             std::vector<std::pair<double, int>> scores;
             for (const auto &[id, cached] : keyframeImages_) {
                 if (!map_.keyframes.at(id).bad)
@@ -179,7 +187,10 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
     }
 
     start = Clock::now();
-    result.mapping = updateMap(map_, mapped, tracking, *context_);
+    result.mapping = [&] {
+        ZoneScopedN("stage: map");
+        return updateMap(map_, mapped, tracking, *context_);
+    }();
     result.mappingSeconds = secondsSince(start);
     result.initialized = result.mapping.initialized;
     result.tracked = result.initialized || tracking.ok;
@@ -199,6 +210,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
         }
     }
     wasLost_ = !result.tracked;
+    FrameMark;
     return result;
 }
 

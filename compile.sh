@@ -20,6 +20,7 @@ help_message="Usage: ./compile.sh [options]
     -o      --optimize-build        Compile with optimization before executing
     -d      --debug-build           Compile with debug options
     -i      --relwithdebinfo-build  Compile with release debug info
+    -f      --profile-build         Compile for benchmarks and profilers: -O2 -g -fno-omit-frame-pointer with Tracy (SLAM_TRACY=OFF ./compile.sh -f to drop it)
     -I      --install_prefix        Installation path
     -p      --pipeline              Enable pipeline build using different compilers and sanitizers and analyzers
     -c      --clean                 Clean cmake-build-* directories and compile.log
@@ -245,6 +246,19 @@ relwithdebinfo() {
     )
 }
 
+# Same flags for every variant we time; frame pointers give perf and Tracy cheap, complete call stacks.
+profile() {
+    echo "===Running with Profile Build===" 2>&1 | handle_output
+    mkdir -p ./cmake-build-profile
+    (
+        pushd ./cmake-build-profile >/dev/null || exit 1
+        cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fno-omit-frame-pointer" ${SLAM_TRACY:+-DSLAM_TRACY=$SLAM_TRACY} -DCMAKE_INSTALL_PREFIX="${install_prefix}" .. 2>&1 | handle_output || exit 1
+        cmake --build . 2>&1 | handle_output || exit 1
+        cmake --install . 2>&1 | handle_output || exit 1
+        popd
+    )
+}
+
 clean() {
     echo "===Cleaning===" 2>&1 | handle_output
     rm -rf cmake-build-* compile.log
@@ -272,6 +286,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -i | --relwithdebinfo-build)
             relwithdebinfo
+            shift
+            ;;
+        -f | --profile-build)
+            profile
             shift
             ;;
         -p | --pipeline)

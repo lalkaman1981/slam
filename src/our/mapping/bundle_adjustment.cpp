@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "bundle_adjustment.hpp"
+#include "profiling.hpp"
 #include "execution.hpp"
 
 #include <algorithm>
@@ -107,6 +108,7 @@ constexpr std::size_t landmark_grain = 16;
 static_assert(jacobian_grain % 2 == 0 && residual_grain % 2 == 0, "residual grains must keep SIMD pairs whole");
 
 double evaluateCost(const BAProblem &problem, bool robust, const execution_context &context) {
+    ZoneScoped;
     std::vector<ObservationResidual> residuals;
     computeObservationResiduals(problem, residuals, false, context);
     double cost = 0.0;
@@ -126,6 +128,7 @@ double observationWeight(const BAProblem &problem, const BAObservation &obs, con
 void buildNormalEquations(const BAProblem &problem, const observation_layout_t &layout,
                           const std::vector<ObservationResidual> &residuals, bool robust, NormalEquations &ne,
                           const execution_context &context) {
+    ZoneScoped;
     const ExecutionMode mode = context.mode();
     ne.A.assign(problem.poses.size(), Mat6{});
     ne.gp.assign(problem.poses.size(), Vec6{});
@@ -163,6 +166,7 @@ void buildNormalEquations(const BAProblem &problem, const observation_layout_t &
 // Schur complement over the points: (A - B C^-1 B^T) dp = -gp + B C^-1 gx, then dx = C^-1 (-gx - B^T dp).
 bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, const NormalEquations &ne,
                 double lambda, std::vector<Vec6> &dp, std::vector<Vec3> &dx, const execution_context &context) {
+    ZoneScoped;
     const ExecutionMode mode = context.mode();
     std::vector<int> freeIndex(problem.poses.size(), -1);
     std::size_t nFree = 0;
@@ -355,6 +359,7 @@ void evaluateObservationPair(const Pose &poseA, const Pose &poseB, const Vec3 &p
 
 void computeObservationResiduals(const BAProblem &problem, std::vector<ObservationResidual> &out,
                                  bool withJacobians, const execution_context &context) {
+    ZoneScoped;
     out.resize(problem.observations.size());
     const ExecutionMode mode = context.mode();
     context.parallel_for(out.size(), withJacobians ? jacobian_grain : residual_grain,
@@ -378,6 +383,7 @@ void computeObservationResiduals(const BAProblem &problem, std::vector<Observati
 }
 
 double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, const execution_context &context) {
+    ZoneScoped;
     double lambda = -1.0;
     double nu = 2.0;
     std::vector<ObservationResidual> residuals;
@@ -448,6 +454,7 @@ double optimizeBAProblem(BAProblem &problem, int iterations, bool robust, const 
 }
 
 BAProblem buildLocalBAProblem(const Map &map, int keyframeId) {
+    ZoneScoped;
     BAProblem problem;
     problem.camera = map.camera;
     problem.chi2Mono = map.config.chi2Mono;
@@ -510,6 +517,7 @@ BAProblem buildLocalBAProblem(const Map &map, int keyframeId) {
 }
 
 BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context &context) {
+    ZoneScoped;
     BAResult result;
     BAProblem problem = buildLocalBAProblem(map, keyframeId);
     for (bool fixed : problem.fixedPose) {
@@ -642,6 +650,7 @@ LandmarkRefinement refineLandmark(const Map &map, int landmarkId, ExecutionMode 
 }
 
 int refineLandmarks(Map &map, const LocalMap &localMap, const execution_context &context) {
+    ZoneScoped;
     std::vector<int> ids;
     std::set<int> seen;
     for (int slot : localMap.landmarkIds) {

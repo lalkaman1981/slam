@@ -26,7 +26,7 @@ struct StageTimes {
     }
 };
 
-class ParallelExtractor {
+class   ParallelExtractor {
 public:
     explicit ParallelExtractor(ExtractOptions options);
     ~ParallelExtractor();

@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "pose_graph.hpp"
+#include "profiling.hpp"
 #include "execution.hpp"
 
 #include <algorithm>
@@ -83,6 +84,7 @@ EdgeLinearization linearizeEdge(const GraphEdge &edge, const std::vector<Pose> &
 }
 
 GraphSystem linearizePoseGraph(const PoseGraph &graph, const execution_context &context) {
+    ZoneScoped;
     const ExecutionMode mode = context.mode();
     GraphSystem system;
     system.variableOfNode.assign(graph.poses.size(), -1);
@@ -146,6 +148,7 @@ GraphSystem linearizePoseGraph(const PoseGraph &graph, const execution_context &
 
 bool solveGraphIncrement(const GraphSystem &system, double lambda, std::vector<double> &delta,
                          const execution_context &context) {
+    ZoneScoped;
     DenseMatrix damped = system.H;
     std::vector<double> rhs(system.b.size());
     for (std::size_t i = 0; i < rhs.size(); ++i) {
@@ -166,6 +169,7 @@ double poseGraphChi2(const PoseGraph &graph) {
 }
 
 PoseGraphResult optimizePoseGraph(PoseGraph &graph, int iterations, const execution_context &context) {
+    ZoneScoped;
     PoseGraphResult result;
     result.initialChi2 = poseGraphChi2(graph);
     double cost = result.initialChi2;

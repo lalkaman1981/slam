@@ -10,6 +10,7 @@ project(${PROJECT_NAME} C CXX) # project(${PROJECT_NAME} C CXX ASM)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 ##########################################################
 # User configurable options of the template
@@ -67,7 +68,25 @@ target_include_directories(${PROJECT_NAME} PRIVATE options_parser src/base)
 
 
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d)
+
+#! Tracy profiler zones (see src/our/profiling.hpp): on by default except in Release; override with -DSLAM_TRACY=ON/OFF.
+#  Needs network on first configure. Must come before the targets: link_libraries only applies to targets created after it.
+if (CMAKE_BUILD_TYPE STREQUAL "Release")
+	option(SLAM_TRACY "Build with Tracy profiler zones" OFF)
+else ()
+	option(SLAM_TRACY "Build with Tracy profiler zones" ON)
+endif ()
+if (SLAM_TRACY)
+	include(FetchContent)
+	set(TRACY_ENABLE ON CACHE BOOL "" FORCE)  # Tracy's own default is OFF
+	FetchContent_Declare(tracy GIT_REPOSITORY https://github.com/wolfpld/tracy.git GIT_TAG v0.14.1 GIT_SHALLOW TRUE
+		SYSTEM)  # Tracy headers count as system headers: no warnings from them in our files
+	FetchContent_MakeAvailable(tracy)
+	target_compile_options(TracyClient PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>)  # not our code: no warnings from building it
+	add_compile_definitions(SLAM_TRACY)
+	link_libraries(Tracy::TracyClient)
+endif ()
 
 #! Implementation variant, chosen at configure time:
 #  Only sets the DEFAULT slam::kMode; every variant can still be called explicitly.
@@ -75,11 +94,13 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc)
 set(SLAM_MODE SEQUENTIAL CACHE STRING "Default SLAM implementation variant")
 set_property(CACHE SLAM_MODE PROPERTY STRINGS SEQUENTIAL SIMD PARALLEL)
 
+#! Person 1's feature extractor: every target that compiles feature_extractor.cpp needs all of these
+set(SLAM_FEATURE_SOURCES src/our/feature_extractor.cpp src/our/kernels.cpp src/our/parallel_extractor.cpp	)
+find_package(Threads REQUIRED)
+
 #! Person 2 tests (plain checks, work in Release too)
 enable_testing()
-add_executable(slam_pose_estimation_tests tests/pose_estimation_tests.cpp src/our/pose_estimation.cpp src/our/feature_extractor.cpp
-    src/our/kernels.cpp src/our/parallel_extractor.cpp)
-find_package(Threads REQUIRED)
+add_executable(slam_pose_estimation_tests tests/pose_estimation_tests.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
 target_link_libraries(slam_pose_estimation_tests PRIVATE opencv_core opencv_imgproc Threads::Threads)
 target_include_directories(slam_pose_estimation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
 add_test(NAME pose_estimation_tests COMMAND slam_pose_estimation_tests)
