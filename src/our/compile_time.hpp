@@ -119,7 +119,7 @@ template <int Lo, int Hi, typename F>
 bool dispatch(int value, F&& f) {
     if (value < Lo || value > Hi) return false;
     [&]<int... I>(std::integer_sequence<int, I...>) {
-        ((value == Lo + I ? (f(std::integral_constant<int, Lo + I>{}), true) : false) || ...);
+        (void)((value == Lo + I ? (f(std::integral_constant<int, Lo + I>{}), true) : false) || ...);
     }(std::make_integer_sequence<int, Hi - Lo + 1>{});
     return true;
 }

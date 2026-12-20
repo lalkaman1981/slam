@@ -493,3 +493,19 @@ bench/inputs/
 report/
 L1/
 person3_artifacts/
+
+rgbd_dataset_freiburg2_pioneer_360*
+output/
+
+# ORB-SLAM project
+build/
+data/tum/
+data/output/
+data/vocabulary.bin
+
+src/fork
+src/base
+images2compare
+data
+build-our
+parallel_extract
