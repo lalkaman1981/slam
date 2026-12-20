@@ -1,6 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.25)
 project(rgbd_slam LANGUAGES CXX)
-set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE)
@@ -19,10 +19,12 @@ endif()
 
 add_library(slam_frontend
     ${SLAM_ROOT}/src/our/feature_extractor.cpp
+    ${SLAM_ROOT}/src/our/kernels.cpp
+    ${SLAM_ROOT}/src/our/parallel_extractor.cpp
     ${SLAM_ROOT}/src/our/processor.cpp
     ${SLAM_ROOT}/src/our/pose_estimation.cpp)
 target_include_directories(slam_frontend PUBLIC ${SLAM_ROOT}/src/our ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(slam_frontend PUBLIC ${OpenCV_LIBS})
+target_link_libraries(slam_frontend PUBLIC ${OpenCV_LIBS} Threads::Threads)
 
 set(MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)
 add_library(slam_mapping

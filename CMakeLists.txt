@@ -1,13 +1,15 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.25)
 
 #! Check every comment after the "#!"
 
 #! CHANGE YOUR PROJECT NAME
 #  It is used as your project's main executable name. 
-set(PROJECT_NAME template)
+set(PROJECT_NAME orbslam)
 project(${PROJECT_NAME} C CXX) # project(${PROJECT_NAME} C CXX ASM)
 
-set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 ##########################################################
 # User configurable options of the template
@@ -55,11 +57,13 @@ include(cmake/CompilerWarnings.cmake)
 ##########################################################
 
 #! Project main executable source compilation
+file(GLOB ORBSLAM_SOURCES CONFIGURE_DEPENDS src/base/*.cpp src/base/*.h)
 add_executable(${PROJECT_NAME} main.cpp
-				options_parser/options_parser.cpp options_parser/options_parser.h)
+				options_parser/options_parser.cpp options_parser/options_parser.h
+				${ORBSLAM_SOURCES})
 
 #! Put path to your project headers
-target_include_directories(${PROJECT_NAME} PRIVATE options_parser)
+target_include_directories(${PROJECT_NAME} PRIVATE options_parser src/base)
 
 
 
@@ -73,17 +77,28 @@ set_property(CACHE SLAM_MODE PROPERTY STRINGS SEQUENTIAL SIMD PARALLEL)
 
 #! Person 2 tests (plain checks, work in Release too)
 enable_testing()
-add_executable(slam_pose_estimation_tests tests/pose_estimation_tests.cpp src/our/pose_estimation.cpp src/our/feature_extractor.cpp)
-target_link_libraries(slam_pose_estimation_tests PRIVATE opencv_core opencv_imgproc)
+add_executable(slam_pose_estimation_tests tests/pose_estimation_tests.cpp src/our/pose_estimation.cpp src/our/feature_extractor.cpp
+    src/our/kernels.cpp src/our/parallel_extractor.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(slam_pose_estimation_tests PRIVATE opencv_core opencv_imgproc Threads::Threads)
 target_include_directories(slam_pose_estimation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
 add_test(NAME pose_estimation_tests COMMAND slam_pose_estimation_tests)
 
 
 #! Add external packages
 # options_parser requires boost::program_options library
-find_package(Boost 1.71.0 COMPONENTS program_options system REQUIRED)
+find_package(Boost 1.71.0 COMPONENTS program_options REQUIRED)
 target_include_directories(${PROJECT_NAME} PRIVATE ${Boost_INCLUDE_DIR})
-target_link_libraries(${PROJECT_NAME} Boost::program_options Boost::system)
+target_link_libraries(${PROJECT_NAME} Boost::program_options)
+
+# Image processing, ORB features and PnP
+find_package(OpenCV REQUIRED)
+target_include_directories(${PROJECT_NAME} PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(${PROJECT_NAME} ${OpenCV_LIBS})
+
+# Linear algebra for geometry and optimization
+find_package(Eigen3 REQUIRED NO_MODULE)
+target_link_libraries(${PROJECT_NAME} Eigen3::Eigen)
 
 ##########################################################
 # Fixed CMakeLists.txt part

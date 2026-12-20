@@ -18,6 +18,10 @@ constexpr double PYRAMID_SCALE = 1.3;
 // Candidates stay this far from the border (orientation radius / BRIEF patch half-size is 15).
 constexpr int PATCH_BORDER = 16;
 constexpr int DESC_SIZE = 4;
+// Execution defaults, chosen from the benchmarks in parallel_extract/ (M3 Max, 640x480):
+// NEON kernels plus 8 threads was the fastest setting; 14 threads was 4 to 7 % slower.
+constexpr bool DEFAULT_USE_SIMD = true;
+constexpr int DEFAULT_THREADS = 8;
 
 using pyramid_t = std::vector<cv::Mat>;
 using pyramid_level_t = cv::Mat;
@@ -54,6 +58,10 @@ struct OrbParams {
     int harris_radius = 3;
     int blur_ksize = 7;                          // smoothing before BRIEF (odd)
     double blur_sigma = 2.0;
+
+    // Execution options. They change only the speed, never the result.
+    bool use_simd = DEFAULT_USE_SIMD;            // ARM NEON kernels (scalar fallback where NEON is not compiled in)
+    int threads = DEFAULT_THREADS;               // threads used per call, caller included; 1 = single thread, 0 = all hardware threads
 };
 
 // Tunable parameters of the matcher.
@@ -141,7 +149,13 @@ std::vector<ORB_Descriptor> create_orb_descs(
     const std::vector<brief_desc_t>& descriptors,
     const std::vector<float>& orientations);
 
+// Uses params.use_simd and params.threads (defaults: SIMD on, 8 threads). The output is
+// bit-identical for every combination. Calls with the same (use_simd, threads) share one
+// thread pool and are serialised; use threads = 1 when calling from several threads.
 std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, const OrbParams& params = {});
+
+// Original single-threaded scalar implementation, kept as the reference for tests and benchmarks.
+std::vector<ORB_Descriptor> extractFeaturesReference(const cv::Mat& gray, const OrbParams& params = {});
 
 // Convenience overload: default parameters with only the keypoint budget changed.
 // Note that top_k is the number of corners kept before the grid selection, so the

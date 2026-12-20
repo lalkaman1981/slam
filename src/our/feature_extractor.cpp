@@ -8,9 +8,13 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <opencv2/imgproc.hpp>
+
+#include "parallel_extractor.hpp"
 
 namespace {
 
@@ -333,7 +337,7 @@ std::vector<ORB_Descriptor> create_orb_descs(
     return orb_descriptors;
 }
 
-std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, const OrbParams& params) {
+std::vector<ORB_Descriptor> extractFeaturesReference(const cv::Mat& gray, const OrbParams& params) {
     if (gray.empty() || gray.type() != CV_8UC1)
         throw std::invalid_argument("gray must be a non-empty CV_8UC1 image");
 
@@ -352,6 +356,35 @@ std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, const OrbParams
     std::vector<brief_desc_t> descriptors = get_descriptors(smoothed, candidates);
 
     return create_orb_descs(candidates, descriptors, orientations);
+}
+
+namespace {
+
+// One extractor (and thread pool) per (simd, threads) pair, created on first use.
+struct SharedExtractor {
+    explicit SharedExtractor(pe::ExtractOptions o) : extractor(o) {}
+    std::mutex mutex;  // ParallelExtractor runs one frame at a time
+    pe::ParallelExtractor extractor;
+};
+
+SharedExtractor& shared_extractor(bool simd, unsigned threads) {
+    static std::mutex map_mutex;
+    static std::map<std::pair<bool, unsigned>, std::unique_ptr<SharedExtractor>> extractors;
+    std::lock_guard<std::mutex> lock(map_mutex);
+    auto& slot = extractors[{simd, threads}];
+    if (!slot) slot = std::make_unique<SharedExtractor>(pe::ExtractOptions{simd, threads});
+    return *slot;
+}
+
+}  // namespace
+
+std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, const OrbParams& params) {
+    unsigned threads = params.threads > 0 ? static_cast<unsigned>(params.threads) : std::thread::hardware_concurrency();
+    if (threads == 0) threads = 1;
+    if (threads == 1 && !params.use_simd) return extractFeaturesReference(gray, params);
+    SharedExtractor& shared = shared_extractor(params.use_simd, threads);
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    return shared.extractor.extract(gray, params);
 }
 
 std::vector<ORB_Descriptor> extractFeatures(const cv::Mat& gray, int top_k) {
