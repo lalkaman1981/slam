@@ -1,7 +1,6 @@
 #pragma once
 
-// updateMap: the per-frame entry point of module 3. Runs the ORB-SLAM Local Mapping steps
-// (Sec. VI A-E) for a new keyframe and then Loop Closing (Sec. VII) on it, sequentially.
+// updateMap runs Local Mapping (Sec. VI A-E) and then Loop Closing (Sec. VII) for each new keyframe.
 
 #include <string>
 
@@ -25,14 +24,14 @@ struct MapUpdateResult {
     LoopClosureResult loop;
 };
 
-MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking, ExecutionMode mode);
+// The caller owns the context and keeps it for the whole sequence, so Parallel starts its threads once.
+MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking,
+                          const execution_context &context);
 
 // Map points as an ASCII PLY point cloud.
 bool exportMap(const Map &map, const std::string &path);
-// Every tracked frame in TUM format (timestamp tx ty tz qx qy qz qw, camera-to-world),
-// reconstructed through the reference keyframes so it includes all map corrections.
+// Every frame in TUM format (camera-to-world), rebuilt via reference keyframes to include map corrections.
 bool exportTrajectory(const Map &map, const std::string &path);
-// Keyframe trajectory in TUM format.
 bool exportKeyframeTrajectory(const Map &map, const std::string &path);
 
 } // namespace slam

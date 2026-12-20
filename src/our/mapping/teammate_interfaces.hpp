@@ -1,9 +1,8 @@
 #pragma once
 
-// Adapters to persons 1 and 2. Matching, scoring, rigid alignment and RANSAC
-// delegate to their unchanged implementations in src/our. Mapping keeps its
-// compact keyframe storage and explicitly converts pose and feature conventions.
+// Adapters that call persons 1 and 2 unchanged and convert pose and feature conventions.
 
+#include <span>
 #include <vector>
 
 #include "slam_types.hpp"
@@ -32,5 +31,9 @@ struct LoopGeometryResult {
 LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candidate,
                                       const std::vector<Match> &matches, const CameraIntrinsics &camera,
                                       ExecutionMode mode);
+
+// Uses map points in each keyframe's camera frame, so triangulated points work without a depth sample.
+LoopGeometryResult verifyLoopGeometry(std::span<const Vec3> currentPoints,
+                                      std::span<const Vec3> candidatePoints, ExecutionMode mode);
 
 } // namespace slam

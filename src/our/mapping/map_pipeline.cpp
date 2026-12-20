@@ -18,7 +18,7 @@ void writeTumLine(std::ofstream &out, double timestamp, const Pose &T_cw) {
         << T_wc.t[1] << ' ' << T_wc.t[2] << ' ' << q[0] << ' ' << q[1] << ' ' << q[2] << ' ' << q[3] << '\n';
 }
 
-// Updates the visible / found counters used by the recent-point culling test (Sec. VI-B).
+// Counters for the recent-point culling test (Sec. VI-B).
 void updateTrackingCounters(Map &map, const TrackingResult &tracking) {
     std::set<int> visible, found;
     for (int slot : tracking.visibleLandmarkIds) {
@@ -39,7 +39,8 @@ void updateTrackingCounters(Map &map, const TrackingResult &tracking) {
 
 } // namespace
 
-MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking, ExecutionMode mode) {
+MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tracking,
+                          const execution_context &context) {
     MapUpdateResult result;
     if (map.keyframes.empty()) {
         result.keyframeId = initializeMap(map, frame);
@@ -61,19 +62,19 @@ MapUpdateResult updateMap(Map &map, const Frame &frame, const TrackingResult &tr
         result.keyframeId = kfId;
         referenceId = kfId;
 
-        // Sec. VI-A: keyframe insertion (observations, new RGB-D points, covisibility, spanning tree).
+        // Sec. VI-A: keyframe insertion.
         result.associated = associateObservations(map, kfId, tracking);
         result.createdFromDepth =
             static_cast<int>(createLandmarks(map, kfId, unmatchedFeatures(map, kfId)).size());
         updateCovisibility(map, kfId);
         // Sec. VI-B .. VI-E.
         result.culledLandmarks = cullLandmarks(map, kfId);
-        result.triangulated = triangulateNewLandmarks(map, kfId);
-        result.fused = fuseLandmarksInNeighbors(map, kfId);
-        result.localBA = localBundleAdjustment(map, kfId, mode);
+        result.triangulated = triangulateNewLandmarks(map, kfId, context);
+        result.fused = fuseLandmarksInNeighbors(map, kfId, context);
+        result.localBA = localBundleAdjustment(map, kfId, context);
         result.culledKeyframes = cullKeyframes(map, kfId);
         // Sec. VII.
-        result.loop = runLoopClosing(map, kfId, mode);
+        result.loop = runLoopClosing(map, kfId, context);
     }
 
     const Keyframe &ref = map.keyframes.at(referenceId);

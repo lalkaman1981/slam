@@ -1,6 +1,6 @@
 # Integrated RGB-D SLAM
 
-The `BA` branch incorporates `origin/pose_estimation_base` at `ddd9bdd`, which already
+The integration incorporates `origin/pose_estimation_base` at `ddd9bdd`, which already
 contains `origin/master` at `15659fe`. Every file from that remote tree is retained
 unchanged, including its root CMake project and placeholder `main.cpp`. Build the
 working pipeline using this separate CMake entry point.
@@ -12,7 +12,9 @@ adapted as `examples/mapping_sequence.cpp`.
 
 ## Build and test
 
-Requires C++23, CMake 3.20+, threads, and OpenCV 4 with `core`, `imgproc`, `imgcodecs`.
+Requires CMake 3.25+, threads, OpenCV 4 with `core`, `imgproc`, `imgcodecs`, and a compiler with
+C++26 support for person 3's code (Apple clang 21 was used). Persons 1 and 2 are built as C++23;
+see [C++26 in person 3's code](#c26-in-person-3s-code).
 Boost is unnecessary for this executable. OpenCV supplies image operations and the
 upstream matrix containers; mapping uses its own Schur-complement bundle adjustment
 and Cholesky pose-graph solver. There is no Ceres/g2o/ready-made BA or graph optimizer.
@@ -27,27 +29,45 @@ ctest --test-dir build/integration --output-on-failure
 
 If OpenCV is outside the normal search path, add
 `-DOpenCV_DIR=/path/to/opencv/lib/cmake/opencv4`. In this workspace a minimal OpenCV
-4.11 build was installed in `/private/tmp/slam-opencv`, so the actual configure command is:
+4.11 build is installed in `~/.local/opencv-4.11.0` (see `bench/BENCHMARK.md`), so the
+actual configure command is:
 
 ```sh
 cmake -S integration -B build/integration \
-  -DOpenCV_DIR=/private/tmp/slam-opencv/lib/cmake/opencv4 \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
   -DCMAKE_BUILD_TYPE=Release
 ```
 
-That temporary dependency can be removed by the OS; use a permanent OpenCV installation
-for ongoing development. To check memory and undefined behavior:
+Person 3's sources are compiled with `-Wall -Wextra -Wpedantic`. To check memory and
+undefined behavior:
 
 ```sh
 cmake -S integration -B build/integration-asan \
-  -DOpenCV_DIR=/private/tmp/slam-opencv/lib/cmake/opencv4 \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
   -DCMAKE_BUILD_TYPE=Debug -DSLAM_SANITIZERS=ON
 cmake --build build/integration-asan -j 8
 ctest --test-dir build/integration-asan --output-on-failure
 ```
 
-The four suites cover the current upstream pose implementation, conversion conventions,
-finite-difference BA Jacobians, SIMD/parallel parity and convergence, real image extraction
+To check the parallel mode for data races, use a separate ThreadSanitizer build
+(`SLAM_TSAN` cannot be combined with `SLAM_SANITIZERS`):
+
+```sh
+cmake -S integration -B build/integration-tsan \
+  -DOpenCV_DIR=$HOME/.local/opencv-4.11.0/lib/cmake/opencv4 \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSLAM_TSAN=ON
+cmake --build build/integration-tsan -j 8
+ctest --test-dir build/integration-tsan --output-on-failure
+```
+
+OpenCV itself is not instrumented. On December 3, 2026 the full 360-frame
+`slam_mapping_sequence --mode parallel --threads 8` run (with its loop closure) finished under
+ThreadSanitizer with no reports. On December 12, 2026 all eight test suites of the C++26 build
+passed under ThreadSanitizer and under AddressSanitizer/UndefinedBehaviorSanitizer.
+
+The test suites cover the current upstream pose implementation, conversion conventions,
+finite-difference BA Jacobians, SIMD parity and convergence, exact parallel parity for
+1, 2, 3 and 8 threads, the thread pool, compile-time checks (`compile_time_tests`), real image extraction
 through tracking and mapping, default settings, lost tracking and relocalization,
 loop candidate consistency and correction, landmark fusion/culling, and exports.
 The remote's old `pose_estimation_core_tests.cpp` references headers absent from that
@@ -66,6 +86,9 @@ build/integration/slam_rgbd /path/to/dataset /path/to/output \
   --fx 517.3 --fy 516.5 --cx 318.6 --cy 255.3 \
   --depth-scale 5000 --mode serial
 ```
+
+`--mode parallel` runs mapping on several threads; `--threads N` sets how many, counting
+the main thread (default: the hardware threads, at most 8).
 
 Image dimensions come from the first RGB frame. Depth units default to 5000 per metre;
 another `--depth-scale` is converted at the input boundary, with invalid depths kept zero.
@@ -108,9 +131,10 @@ angles, depth per feature and 32 descriptor bytes. Both use world-to-camera pose
 Mapping's rotation-first twists are explicitly permuted to the upstream translation-first
 convention. Shared SE(3) operations delegate to person 2's code.
 
-Loop matching/scoring reuse person 1; loop geometry calls person 2's RANSAC on
-candidate-to-current 3D pairs. Per-feature depths avoid collisions from reconstructing
-a depth raster. Inlier masks are mapped back to their original match indices.
+Loop matching/scoring reuse person 1; loop hypotheses call person 2's RANSAC on
+existing map points expressed in the candidate/current cameras. Person 3 then performs
+reciprocal guided matching and robust bidirectional reprojection refinement. These
+steps support triangulated landmarks without stored sensor-depth samples.
 
 The CLI's `--mode` selects **person 3's mapping implementation**. The remote only
 provides serial extraction and tracking, and those remain serial in every run.
@@ -118,13 +142,51 @@ provides serial extraction and tracking, and those remain serial in every run.
 | Mapping mode | Implementation |
 | --- | --- |
 | `serial` | Scalar observations, optimization and map operations |
-| `serial_simd` | Explicit FP64 NEON/SSE2 pairs for projection, residuals/Jacobians, point refinement and matrix products; scalar tails |
-| `parallel` | Independent observation/point/edge/candidate jobs; private BA accumulators and deterministic ordered reductions; shared-map writes after workers join |
+| `serial_simd` | Two-lane FP64 vectors for projection, residuals/Jacobians, loop refinement, Schur products and Cholesky dot products; scalar tails |
+| `parallel` | A thread pool started once per pipeline (`execution_context`). Split over threads: BA residuals, normal equations, Schur complement and point updates, the Cholesky factorization of large systems, landmark refinement, visible-landmark search, triangulation search and checks, fusion search, map correction, pose-graph linearization and loop candidates. Map changes are applied in serial order |
 
-SIMD requires AArch64 NEON or SSE2 and reports an error on unsupported architectures.
-Parallel execution uses at most eight workers and runs small jobs serially to limit
-thread overhead. Output parity is checked numerically; tiny floating-point differences
-are expected from grouping sums differently.
+`serial_simd` runs on every platform. The backend is chosen at compile time:
+
+| Target | Backend (`simdBackendName()`) |
+| --- | --- |
+| AArch64 (GCC, Clang, MSVC) | `neon`: explicit NEON intrinsics |
+| x86-64, or x86 with SSE2 (GCC, Clang, MSVC) | `sse2`: explicit SSE2 intrinsics |
+| Other GCC/Clang targets (32-bit ARM, RISC-V, POWER, WebAssembly, ...) | `vector-extensions`: portable GCC/Clang vectors, lowered to the target's SIMD unit or to scalar code |
+| Other compilers | `scalar`: same paired algorithm on two scalars |
+
+`slam_rgbd`, `slam_mapping_sequence` and `slam_mapping_bench` print the backend on
+stderr. Configure with `-DSLAM_SIMD_BACKEND=portable` or `scalar` to force the
+portable or scalar backend; `auto` (the default) uses the table above. Forcing
+`scalar` separates the effect of the paired data layout from the effect of SIMD lanes.
+Checked so far: all three backends on Apple arm64 and on x86-64 (Rosetta), and a
+compile of the portable backend for 32-bit ARM. MSVC, RISC-V, POWER and WebAssembly
+builds have not been run.
+
+Parallel mode gives the same output as serial, bit for bit, for any thread count.
+`execution_context::parallel_for` splits a range into fixed chunks
+`[k * grain, (k + 1) * grain)` that do not depend on the number of threads. Each chunk
+writes only its own outputs, every sum is formed in the same order as in serial code, and
+map changes (new landmarks, fusion, observations) are applied in serial order after a
+parallel search. Small jobs, such as the 42-unknown pose graph in the benchmarks, run as
+one chunk on the calling thread. The tests compare parallel results with `==` for 1, 2, 3
+and 8 threads, and `cmp` finds `trajectory.txt`, `keyframe_trajectory.txt` and `map.ply`
+identical to serial on desk2 and on the synthetic sequence. `serial_simd` changes the
+order of some sums, so its results agree with serial to about 1e-11.
+
+Mapping time measured on December 3, 2026 (Apple M5 Max, Release build). Synthetic is the
+total `updateMap` time of `slam_mapping_sequence`, median of 3 runs; desk2 is the mapping
+time `slam_rgbd` prints for TUM fr1/desk2, one run each.
+
+| Mode | Threads | Synthetic (s) | desk2 (s) |
+| --- | --- | --- | --- |
+| `serial` | 1 | 2.50 | 5.05 |
+| `serial_simd` | 1 | 2.32 | 4.54 |
+| `parallel` | 2 | 1.71 | 3.64 |
+| `parallel` | 4 | 1.30 | 2.87 |
+| `parallel` | 8 | 1.16 | 2.69 |
+
+Extraction and tracking are serial in every mode. `bench/BENCHMARK.md` has the full setup
+and the comparison with the previous parallel mode.
 
 ```sh
 # End-to-end mapping on recorded synthetic features/poses with known ground truth:
@@ -132,12 +194,51 @@ build/integration/slam_mapping_sequence /tmp/slam-map-benchmark --mode all
 
 # Isolated residual/Jacobian throughput with numerical checks:
 build/integration/slam_mapping_bench
+
+# Native scalar/SIMD/parallel Cholesky solve with a known solution:
+build/integration/slam_mapping_bench --solver
 ```
 
 `slam_mapping_sequence` preserves the original 360-frame room trajectory. It supplies
 simulated tracking, so use `slam_rgbd` to exercise actual extraction and pose estimation.
-The benchmark reports kernel speedups, not whole-SLAM speedups. Use the same input,
+`slam_mapping_bench` measures single kernels; the table above has whole-run mapping times. Use the same input,
 configuration, compiler and machine when comparing modes.
+
+## C++26 in person 3's code
+
+`slam_mapping` and everything built on it compile as C++26 (`cxx_std_26`, `-std=c++26` on Apple
+clang 21). `slam_frontend` and person 2's test stay C++23, and teammates' files are unchanged.
+
+| Feature | Standard | Where | Purpose |
+| --- | --- | --- | --- |
+| `consteval` table builder, `constexpr std::array` | C++20 | `map.hpp`: `make_pyramid_tables`, `pyramid` | The scale, sigma² and 1/sigma² tables are computed by the compiler with the loop `createMap` used to run, so the values are unchanged. `static_assert(pyramid_scale == PYRAMID_SCALE)` in `integration_adapters.cpp` replaces the run-time pyramid check. |
+| `static_assert` on former comments | C++11, HIC 7.1.10 | BA grains, Cholesky block size, descriptor size, cache line | A wrong constant stops the build. |
+| `constexpr` matrices and SE(3) helpers | C++20 | `Matrix`, `dot`, `cross`, `skew`, `invert3`, `DenseMatrix`, `transformPoint`, quaternions | `tests/compile_time_tests.cpp` checks them with `static_assert`. A read outside a matrix in such a check is a compile error. |
+| `if consteval` | C++23 | `constant_math.hpp`, `detail::innerProduct` | The compiler takes a plain arithmetic path; the run time keeps `std::sqrt` and the NEON/SSE2 code. With it, the whole blocked Cholesky (`cholesky.hpp`) runs inside `static_assert` on exact systems. |
+| Structured binding packs | C++26 | `dot` | `auto &[... x] = a.data; return (0.0 + ... + (x * y));`. The products are expanded at compile time, in the loop's order. |
+| `std::mdspan`, multidimensional `operator[]` | C++23 | `DenseMatrix` (`layout_right` mapping, `view()`), `cholesky.hpp` | Indexing goes through the standard mapping in place of hand-written `r * n + c`. |
+| `std::expected` | C++23 | `solveCholesky`, `invert3` | A failed solve reports the reason and the column or row (`solve_error_t`); the tests check both. |
+| Concepts | C++20 | `range_function` (`parallel_for`), `row_runner` (Cholesky), `Matrix::identity() requires (R == C)` | A wrong callable or matrix shape gives a short error at the call. |
+| `= delete("reason")`, `_` | C++26 | `thread_pool.hpp`, `execution_context.hpp` | The reason appears in the compile error; lock guards are named `_`. |
+
+All of these leave run-time results unchanged: the tests compare the folded `dot`, the
+pyramid tables and the run-time `square_root` with the former code bit for bit. TUM
+fr1/desk2 and the synthetic sequence write byte-identical `trajectory.txt`,
+`keyframe_trajectory.txt` and `map.ply` to commit `ab55100` in serial, serial_simd and
+parallel modes. Mapping time is within 1% of `ab55100` on both sequences (December 12,
+2026, 3 interleaved runs per mode).
+
+Not used, and why:
+
+- **Contracts, reflection and `template for`:** Apple clang 21 does not implement them. GCC 16.1 does, with `-fcontracts` and `-freflection`. A macro wrapper would break HIC 16.1.1, so they are not in the code. With GCC 16 these checks would become contracts:
+  - `parallel_for`: `pre(grain > 0)`
+  - `detail::innerProduct`: `pre(a.size() == b.size())`, now an `assert`
+  - `Matrix::operator()` and `DenseMatrix::operator()`: `pre(r < rows && c < cols)`
+  - `thread_pool::submit`: `pre(!done_m)`
+  - `quaternionToRotation`: `post(R: orthonormal)`, with the observe semantic
+- **Not in libc++ 21:** `std::simd`, `<linalg>`, `submdspan`, `inplace_vector` and `std::execution`.
+- **Modules:** the Command Line Tools have no `clang-scan-deps`, which CMake needs for them.
+- **Optimizer hints** (`[[likely]]`, `[[assume]]`, `[[indeterminate]]`) and compile-time `ExecutionMode` dispatch: waiting for benchmark runs. Each is kept only if it measurably helps.
 
 ## Paper scope and limits
 
@@ -147,6 +248,11 @@ RGB-D adaptation: metric depth initialization and fixed-scale SE(3), with virtua
 depth residuals. It is not a reproduction of the paper's monocular initializer, learned
 BoW vocabulary, or Sim(3) scale correction. Place recognition uses descriptor similarity
 over old keyframes, and the dense graph solver is intended for small experiments.
+
+Person 3's implementation has been checked against the authors' original C++ source.
+See [paper_mapping.md](paper_mapping.md) for the routine-by-routine correspondence,
+the corrected mapping behavior and the explicit RGB-D/team-interface differences.
+This mapping revision does not replace person 2's depth-dependent tracking or recovery.
 
 Input must already be registered to a pinhole camera; the integration does not estimate
 calibration or remove lens distortion. Real sequence tracking can be lost; successful

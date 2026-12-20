@@ -5,10 +5,8 @@
 #include "execution.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -19,9 +17,14 @@ namespace slam {
 namespace {
 
 constexpr int kNone = -1;
-constexpr int kHistogramBins = 30;
 constexpr double kEpipolarChi2 = 3.84; // 95% chi-square, 1 DoF
 constexpr int kLocalMapMaxKeyframes = 80;
+// Items per parallel chunk (execution_context::parallel_for). The chunks never change results.
+constexpr std::size_t visible_grain = 128;
+constexpr std::size_t triangulation_grain = 16; // keypoints, each compared with a whole keyframe
+constexpr std::size_t pair_grain = 16;          // keypoint pairs triangulated (4x4 eigenproblem each)
+constexpr std::size_t fusion_grain = 64;
+constexpr std::size_t refresh_grain = 32;
 
 std::size_t toIndex(int i) { return static_cast<std::size_t>(i); }
 
@@ -89,88 +92,71 @@ bool checkDistEpipolarLine(const Keypoint &kp1, const Keypoint &kp2, const Mat3 
     return num * num / den < kEpipolarChi2 * sigma2;
 }
 
-// Keeps histogram bins holding the three largest counts (ORB-SLAM ComputeThreeMaxima).
-std::vector<bool> rotationConsistency(const std::vector<std::vector<std::size_t>> &histogram,
-                                      std::size_t nMatches) {
-    std::array<std::size_t, 3> top{};
-    std::array<int, 3> topBin{kNone, kNone, kNone};
-    for (std::size_t b = 0; b < histogram.size(); ++b) {
-        const std::size_t s = histogram[b].size();
-        if (s > top[0]) {
-            top = {s, top[0], top[1]};
-            topBin = {static_cast<int>(b), topBin[0], topBin[1]};
-        } else if (s > top[1]) {
-            top = {top[0], s, top[1]};
-            topBin = {topBin[0], static_cast<int>(b), topBin[1]};
-        } else if (s > top[2]) {
-            top[2] = s;
-            topBin[2] = static_cast<int>(b);
-        }
-    }
-    if (static_cast<double>(top[1]) < 0.1 * static_cast<double>(top[0]))
-        topBin[1] = topBin[2] = kNone;
-    else if (static_cast<double>(top[2]) < 0.1 * static_cast<double>(top[0]))
-        topBin[2] = kNone;
+// A keypoint of the second keyframe that may pair with keypoint i1 of the first.
+struct triangulation_candidate_t {
+    int i1 = kNone;
+    int i2 = kNone;
+    int distance = 0;
+};
 
-    std::vector<bool> keep(nMatches, false);
-    for (int b : topBin) {
-        if (b < 0) continue;
-        for (std::size_t m : histogram[toIndex(b)])
-            keep[m] = true;
-    }
-    return keep;
-}
-
-// Unassociated keypoint pairs satisfying the epipolar constraint (ORB-SLAM SearchForTriangulation,
-// brute force instead of the BoW vocabulary tree).
-std::vector<std::pair<int, int>> searchForTriangulation(const Map &map, const Keyframe &kf1,
-                                                        const Keyframe &kf2, const Mat3 &F12) {
+// SearchForTriangulation without BoW: parallel candidates, serial greedy pairing, same pairs in every mode.
+std::vector<std::pair<int, int>> searchForTriangulation(const Map &map, const Keyframe &kf1, const Keyframe &kf2,
+                                                        const Mat3 &F12, const execution_context &context) {
     const CameraIntrinsics &cam = map.camera;
     const Vec3 c2 = transformPoint(kf2.T_cw, cameraCenter(kf1.T_cw));
     const double ex = cam.fx * c2[0] / c2[2] + cam.cx;
     const double ey = cam.fy * c2[1] / c2[2] + cam.cy;
 
-    std::vector<bool> used2(kf2.frame.keypoints.size(), false);
+    std::vector<unsigned char> used2(kf2.frame.keypoints.size(), 0U);
     for (std::size_t i = 0; i < used2.size(); ++i)
-        used2[i] = resolveLandmarkId(map, kf2.landmarkIds[i]) >= 0;
+        used2[i] = resolveLandmarkId(map, kf2.landmarkIds[i]) >= 0 ? 1U : 0U;
+
+    // One list per chunk of i1; a chunk writes only its own list.
+    const std::size_t n1 = kf1.frame.keypoints.size();
+    std::vector<std::vector<triangulation_candidate_t>> found((n1 + triangulation_grain - 1) / triangulation_grain);
+    context.parallel_for(n1, triangulation_grain, [&map, &kf1, &kf2, &F12, &used2, &found, ex,
+                                                   ey](std::size_t begin, std::size_t end) {
+        std::vector<triangulation_candidate_t> &out = found[begin / triangulation_grain];
+        const int threshold = map.config.descriptorThresholdLow;
+        for (std::size_t i1 = begin; i1 < end; ++i1) {
+            if (resolveLandmarkId(map, kf1.landmarkIds[i1]) >= 0) continue;
+            const Keypoint &kp1 = kf1.frame.keypoints[i1];
+            const bool stereo1 = kf1.frame.depths[i1] > 0.0f;
+            const std::size_t first = out.size();
+            for (std::size_t i2 = 0; i2 < kf2.frame.keypoints.size(); ++i2) {
+                if (used2[i2] != 0U) continue;
+                const int dist = hammingDistance(kf1.frame.descriptors[i1], kf2.frame.descriptors[i2]);
+                if (dist > threshold) continue;
+                const Keypoint &kp2 = kf2.frame.keypoints[i2];
+                const bool stereo2 = kf2.frame.depths[i2] > 0.0f;
+                if (!stereo1 && !stereo2) {
+                    const double dx = ex - kp2.u, dy = ey - kp2.v;
+                    if (dx * dx + dy * dy < 100.0 * map.scaleFactors[toIndex(kp2.octave)]) continue;
+                }
+                if (checkDistEpipolarLine(kp1, kp2, F12, map.levelSigma2[toIndex(kp2.octave)]))
+                    out.push_back({static_cast<int>(i1), static_cast<int>(i2), dist});
+            }
+            std::sort(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+                      [](const triangulation_candidate_t &a, const triangulation_candidate_t &b) {
+                          return a.distance != b.distance ? a.distance < b.distance : a.i2 > b.i2;
+                      });
+        }
+    });
 
     std::vector<std::pair<int, int>> pairs;
-    std::vector<std::vector<std::size_t>> histogram(kHistogramBins);
-    for (std::size_t i1 = 0; i1 < kf1.frame.keypoints.size(); ++i1) {
-        if (resolveLandmarkId(map, kf1.landmarkIds[i1]) >= 0) continue;
-        const Keypoint &kp1 = kf1.frame.keypoints[i1];
-        const bool stereo1 = kf1.frame.depths[i1] > 0.0f;
-        int bestDist = map.config.descriptorThresholdLow;
-        int bestIdx = kNone;
-        for (std::size_t i2 = 0; i2 < kf2.frame.keypoints.size(); ++i2) {
-            if (used2[i2]) continue;
-            const int dist = hammingDistance(kf1.frame.descriptors[i1], kf2.frame.descriptors[i2]);
-            if (dist > map.config.descriptorThresholdLow || dist > bestDist) continue;
-            const Keypoint &kp2 = kf2.frame.keypoints[i2];
-            const bool stereo2 = kf2.frame.depths[i2] > 0.0f;
-            if (!stereo1 && !stereo2) {
-                const double dx = ex - kp2.u, dy = ey - kp2.v;
-                if (dx * dx + dy * dy < 100.0 * map.scaleFactors[toIndex(kp2.octave)]) continue;
-            }
-            if (checkDistEpipolarLine(kp1, kp2, F12, map.levelSigma2[toIndex(kp2.octave)])) {
-                bestIdx = static_cast<int>(i2);
-                bestDist = dist;
+    for (const std::vector<triangulation_candidate_t> &chunk : found) {
+        for (std::size_t c = 0; c < chunk.size();) {
+            const int i1 = chunk[c].i1;
+            bool matched = false;
+            for (; c < chunk.size() && chunk[c].i1 == i1; ++c) {
+                if (matched || used2[toIndex(chunk[c].i2)] != 0U) continue;
+                used2[toIndex(chunk[c].i2)] = 1U;
+                pairs.emplace_back(i1, chunk[c].i2);
+                matched = true;
             }
         }
-        if (bestIdx < 0) continue;
-        used2[toIndex(bestIdx)] = true;
-        double rot = kp1.angle - kf2.frame.keypoints[toIndex(bestIdx)].angle;
-        if (rot < 0.0) rot += 360.0;
-        const auto bin = static_cast<std::size_t>(std::lround(rot * kHistogramBins / 360.0)) % kHistogramBins;
-        histogram[bin].push_back(pairs.size());
-        pairs.emplace_back(static_cast<int>(i1), bestIdx);
     }
-
-    const std::vector<bool> keep = rotationConsistency(histogram, pairs.size());
-    std::vector<std::pair<int, int>> filtered;
-    for (std::size_t m = 0; m < pairs.size(); ++m)
-        if (keep[m]) filtered.push_back(pairs[m]);
-    return filtered;
+    return pairs;
 }
 
 // Linear triangulation from normalized image coordinates (smallest singular vector of A).
@@ -201,31 +187,103 @@ bool triangulateDLT(const Vec3 &xn1, const Vec3 &xn2, const Pose &T1, const Pose
     return true;
 }
 
+// Sec. VI-C pair checks: parallax, DLT, depth, reprojection, scale. Reads only the two keyframes.
+bool triangulatePair(const Map &map, const Keyframe &kf1, const Keyframe &kf2, int i1, int i2, Vec3 &X) {
+    const MapConfig &cfg = map.config;
+    const CameraIntrinsics &cam = map.camera;
+    const Keypoint &kp1 = keypointOf(kf1, i1);
+    const Keypoint &kp2 = keypointOf(kf2, i2);
+    const Vec3 xn1 = makeVec3((kp1.u - cam.cx) / cam.fx, (kp1.v - cam.cy) / cam.fy, 1.0);
+    const Vec3 xn2 = makeVec3((kp2.u - cam.cx) / cam.fx, (kp2.v - cam.cy) / cam.fy, 1.0);
+    const Vec3 ray1 = kf1.T_cw.R.transpose() * xn1;
+    const Vec3 ray2 = kf2.T_cw.R.transpose() * xn2;
+    const double cosParallax = dot(ray1, ray2) / (norm(ray1) * norm(ray2));
+    if (!(cosParallax > 0.0 && cosParallax < cfg.maxParallaxCos)) return false;
+
+    if (!triangulateDLT(xn1, xn2, kf1.T_cw, kf2.T_cw, X)) return false;
+    const Vec3 x1 = transformPoint(kf1.T_cw, X);
+    const Vec3 x2 = transformPoint(kf2.T_cw, X);
+    if (x1[2] <= 0.0 || x2[2] <= 0.0) return false;
+
+    auto reprojectionOk = [&map, &cam, &cfg](const Vec3 &xc, const Keypoint &kp) {
+        const double eu = cam.fx * xc[0] / xc[2] + cam.cx - kp.u;
+        const double ev = cam.fy * xc[1] / xc[2] + cam.cy - kp.v;
+        return eu * eu + ev * ev <= cfg.chi2Mono * map.levelSigma2[toIndex(kp.octave)];
+    };
+    if (!reprojectionOk(x1, kp1) || !reprojectionOk(x2, kp2)) return false;
+
+    const double dist1 = norm(X - cameraCenter(kf1.T_cw));
+    const double dist2 = norm(X - cameraCenter(kf2.T_cw));
+    if (dist1 == 0.0 || dist2 == 0.0) return false;
+    const double ratioFactor = 1.5 * pyramid_scale;
+    const double ratioDist = dist2 / dist1;
+    const double ratioOctave = map.scaleFactors[toIndex(kp1.octave)] / map.scaleFactors[toIndex(kp2.octave)];
+    return !(ratioDist * ratioFactor < ratioOctave || ratioDist > ratioOctave * ratioFactor);
+}
+
+struct fusion_match_t {
+    int landmarkId = kNone; // the slot resolved when searching; kNone if it is bad
+    int keypoint = kNone;
+};
+
+// One-landmark search of ORBmatcher::Fuse. Reads the map only, so it is safe to call in parallel.
+fusion_match_t searchFusionMatch(const Map &map, const Keyframe &kf, int slot, double radiusFactor,
+                                 bool checkReprojection) {
+    const CameraIntrinsics &cam = map.camera;
+    fusion_match_t match;
+    match.landmarkId = resolveLandmarkId(map, slot);
+    if (match.landmarkId < 0) return match;
+    const Landmark &lm = map.landmarks.at(match.landmarkId);
+    if (lm.observations.count(kf.id) != 0) return match;
+
+    const Vec3 pointCamera = transformPoint(kf.T_cw, lm.position);
+    double u = 0.0, v = 0.0;
+    if (!project(pointCamera, cam, u, v)) return match;
+    const Vec3 PO = lm.position - cameraCenter(kf.T_cw);
+    const double dist = norm(PO);
+    if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) return match;
+    if (dot(PO, lm.normal) < 0.5 * dist) return match;
+
+    const int level = predictScaleLevel(lm, dist);
+    const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
+    int bestDist = 256, bestIdx = kNone;
+    for (int idx : featuresInArea(map, kf, u, v, radius, -1, -1)) {
+        const Keypoint &kp = keypointOf(kf, idx);
+        if (kp.octave < level - 1 || kp.octave > level) continue;
+        if (checkReprojection) {
+            const double eu = u - kp.u, ev = v - kp.v;
+            double error2 = eu * eu + ev * ev;
+            double threshold = map.config.chi2Mono;
+            const float depth = kf.frame.depths[toIndex(idx)];
+            if (map.config.useDepthInBundleAdjustment && depth > 0.0f) {
+                // RGB-D uses the same virtual right-image observation as local BA.
+                const double er = eu - cam.bf / pointCamera[2] + cam.bf / depth;
+                error2 += er * er;
+                threshold = map.config.chi2Stereo;
+            }
+            if (error2 * map.invLevelSigma2[toIndex(kp.octave)] > threshold) continue;
+        }
+        const int d = hammingDistance(lm.descriptor, kf.frame.descriptors[toIndex(idx)]);
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = idx;
+        }
+    }
+    if (bestIdx >= 0 && bestDist <= map.config.descriptorThresholdLow) match.keypoint = bestIdx;
+    return match;
+}
+
 } // namespace
 
 Map createMap(const CameraIntrinsics &camera, const MapConfig &config) {
     Map map;
     map.camera = camera;
     map.config = config;
-    map.scaleFactors.resize(toIndex(config.levels));
-    map.levelSigma2.resize(toIndex(config.levels));
-    map.invLevelSigma2.resize(toIndex(config.levels));
-    double s = 1.0;
-    for (std::size_t l = 0; l < map.scaleFactors.size(); ++l) {
-        map.scaleFactors[l] = s;
-        map.levelSigma2[l] = s * s;
-        map.invLevelSigma2[l] = 1.0 / (s * s);
-        s *= config.scaleFactor;
-    }
     return map;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Map maintenance helpers
-// ---------------------------------------------------------------------------------------------
-
 int resolveLandmarkId(const Map &map, int landmarkId) {
-    for (int guard = 0; landmarkId >= 0 && guard < 64; ++guard) {
+    for (std::size_t guard = 0; landmarkId >= 0 && guard < map.landmarks.size(); ++guard) {
         const auto it = map.landmarks.find(landmarkId);
         if (it == map.landmarks.end()) return kNone;
         if (!it->second.bad) return landmarkId;
@@ -296,8 +354,7 @@ void setKeyframeBad(Map &map, int keyframeId) {
     }
     kf.covisibilityWeights.clear();
 
-    // Reassign children in the spanning tree: each child takes the most covisible keyframe among
-    // the parent and already reassigned children (ORB-SLAM KeyFrame::SetBadFlag).
+    // Each child takes the most covisible of the parent and reassigned children (ORB-SLAM SetBadFlag).
     std::set<int> parentCandidates{kf.parentId};
     std::set<int> children = kf.childIds;
     while (!children.empty()) {
@@ -305,7 +362,8 @@ void setKeyframeBad(Map &map, int keyframeId) {
         for (int childId : children) {
             const Keyframe &child = map.keyframes.at(childId);
             if (child.bad) continue;
-            for (const auto &[candidate, w] : child.covisibilityWeights) {
+            for (int candidate : covisibleKeyframes(map, childId)) {
+                const int w = child.covisibilityWeights.at(candidate);
                 if (parentCandidates.count(candidate) != 0 && w > bestWeight) {
                     bestWeight = w;
                     bestChild = childId;
@@ -337,13 +395,17 @@ void updateNormalAndDepth(Map &map, int landmarkId) {
         lm.referenceKeyframeId = lm.observations.begin()->first;
 
     Vec3 normal{};
+    std::size_t directions = 0;
     for (const auto &[kfId, idx] : lm.observations) {
         const Vec3 dir = lm.position - cameraCenter(map.keyframes.at(kfId).T_cw);
         const double n = norm(dir);
-        if (n > 0.0) normal += (1.0 / n) * dir;
+        if (n > 0.0) {
+            normal += (1.0 / n) * dir;
+            ++directions;
+        }
     }
-    const double n = norm(normal);
-    if (n > 0.0) lm.normal = (1.0 / n) * normal;
+    // Average unit rays, preserving their angular spread for the viewing-angle test.
+    lm.normal = directions ? (1.0 / static_cast<double>(directions)) * normal : Vec3{};
 
     const Keyframe &ref = map.keyframes.at(lm.referenceKeyframeId);
     const double dist = norm(lm.position - cameraCenter(ref.T_cw));
@@ -352,16 +414,16 @@ void updateNormalAndDepth(Map &map, int landmarkId) {
     lm.minDistance = lm.maxDistance / map.scaleFactors.back();
 }
 
-int predictScaleLevel(const Map &map, const Landmark &landmark, double distance) {
+int predictScaleLevel(const Landmark &landmark, double distance) {
     const double ratio = landmark.maxDistance / distance;
-    const int level = static_cast<int>(std::ceil(std::log(ratio) / std::log(map.config.scaleFactor)));
-    return std::clamp(level, 0, map.config.levels - 1);
+    const int level = static_cast<int>(std::ceil(std::log(ratio) / std::log(pyramid_scale)));
+    return std::clamp(level, 0, static_cast<int>(pyramid_levels) - 1);
 }
 
-std::vector<int> covisibleKeyframes(const Map &map, int keyframeId, int minWeight) {
+std::vector<int> connectedKeyframes(const Map &map, int keyframeId) {
     std::vector<std::pair<int, int>> weighted;
     for (const auto &[otherId, w] : map.keyframes.at(keyframeId).covisibilityWeights) {
-        if (w < minWeight || map.keyframes.at(otherId).bad) continue;
+        if (w <= 0 || map.keyframes.at(otherId).bad) continue;
         weighted.emplace_back(w, otherId);
     }
     std::sort(weighted.begin(), weighted.end(), [](const auto &a, const auto &b) {
@@ -371,6 +433,19 @@ std::vector<int> covisibleKeyframes(const Map &map, int keyframeId, int minWeigh
     ids.reserve(weighted.size());
     for (const auto &[w, id] : weighted)
         ids.push_back(id);
+    return ids;
+}
+
+std::vector<int> covisibleKeyframes(const Map &map, int keyframeId, int minWeight) {
+    auto ids = connectedKeyframes(map, keyframeId);
+    const auto &weights = map.keyframes.at(keyframeId).covisibilityWeights;
+    const int threshold = minWeight > 0 ? minWeight : map.config.covisibilityMinShared;
+    const auto end = std::find_if(ids.begin(), ids.end(),
+                                  [&](int id) { return weights.at(id) < threshold; });
+    if (minWeight == 0 && end == ids.begin() && !ids.empty())
+        ids.resize(1);
+    else
+        ids.erase(end, ids.end());
     return ids;
 }
 
@@ -421,10 +496,6 @@ std::vector<int> unmatchedFeatures(const Map &map, int keyframeId) {
     return unmatched;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Plan functions
-// ---------------------------------------------------------------------------------------------
-
 int initializeMap(Map &map, const Frame &firstFrame) {
     if (!map.keyframes.empty()) throw std::logic_error("initializeMap: map is already initialized");
     const auto validDepth =
@@ -445,8 +516,10 @@ int initializeMap(Map &map, const Frame &firstFrame) {
 
 bool shouldInsertKeyframe(const Frame &frame, const TrackingResult &tracking, const Map &map) {
     const MapConfig &cfg = map.config;
-    if (!tracking.ok || map.keyframes.empty()) return false;
-    const int nKeyframes = static_cast<int>(map.keyframes.size());
+    if (!tracking.ok || map.keyframes.empty() || !cfg.localMappingIdle) return false;
+    // Count active keyframes; culled ones remain only as trajectory references.
+    const int nKeyframes = static_cast<int>(std::count_if(
+        map.keyframes.begin(), map.keyframes.end(), [](const auto &entry) { return !entry.second.bad; }));
 
     // Condition 1: more than 20 frames since the last relocalization.
     if (map.lastRelocalizationFrameId >= 0 &&
@@ -554,8 +627,8 @@ LocalMap selectLocalMap(const Map &map, const std::vector<int> &trackedLandmarkI
 
 std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap &localMap,
                                                   const Pose &predictedPose, const CameraIntrinsics &camera,
-                                                  ExecutionMode mode) {
-    detail::requireSimdSupport(mode);
+                                                  const execution_context &context) {
+    const ExecutionMode mode = context.mode();
     std::vector<int> ids;
     std::vector<Vec3> positions;
     for (int slot : localMap.landmarkIds) {
@@ -565,8 +638,9 @@ std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap
         positions.push_back(map.landmarks.at(id).position);
     }
     std::vector<Vec3> cameraPoints(ids.size());
-    detail::runPartitions(ids.size(), detail::workerCount(ids.size(), mode),
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
+    // visible_grain is even, so SerialSimd pairs never straddle two chunks.
+    context.parallel_for(ids.size(), visible_grain,
+                          [&predictedPose, &positions, &cameraPoints, mode](std::size_t begin, std::size_t end) {
                               std::size_t i = begin;
                               if (mode == ExecutionMode::SerialSimd) {
                                   for (; i + 1 < end; i += 2) {
@@ -586,8 +660,9 @@ std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap
     const Vec3 Ow = cameraCenter(predictedPose);
     std::vector<VisibleLandmark> candidates(ids.size());
     std::vector<unsigned char> keep(ids.size(), 0);
-    detail::runPartitions(ids.size(), detail::workerCount(ids.size(), mode),
-                          [&](std::size_t begin, std::size_t end, std::size_t) {
+    context.parallel_for(ids.size(), visible_grain,
+                          [&map, &ids, &cameraPoints, &camera, &Ow, &candidates, &keep](std::size_t begin,
+                                                                                       std::size_t end) {
                               for (std::size_t i = begin; i < end; ++i) {
                                   const int id = ids[i];
                                   const Landmark &lm = map.landmarks.at(id);
@@ -600,7 +675,7 @@ std::vector<VisibleLandmark> findVisibleLandmarks(const Map &map, const LocalMap
                                       continue;
                                   const double viewCos = dot(PO, lm.normal) / dist;
                                   if (viewCos < 0.5) continue;
-                                  candidates[i] = {id, u, v, predictScaleLevel(map, lm, dist), viewCos};
+                                  candidates[i] = {id, u, v, predictScaleLevel(lm, dist), viewCos};
                                   keep[i] = 1;
                               }
                           });
@@ -627,8 +702,7 @@ int associateObservations(Map &map, int keyframeId, const TrackingResult &tracki
 }
 
 std::vector<int> createLandmarks(Map &map, int keyframeId, const std::vector<int> &unmatched) {
-    // ORB-SLAM2 RGB-D: create points from the closest depths first; keep going past the close
-    // threshold until at least minNewPointsPerKeyframe points are associated.
+    // ORB-SLAM2 RGB-D: closest depths first, past the close threshold until enough new points exist.
     const Keyframe &kf = map.keyframes.at(keyframeId);
     const std::set<int> candidates(unmatched.begin(), unmatched.end());
     std::vector<int> order;
@@ -687,8 +761,7 @@ void chooseRepresentativeDescriptor(Map &map, int landmarkId) {
 }
 
 int cullLandmarks(Map &map, int currentKeyframeId) {
-    // Sec. VI-B: during its first three keyframes a new point must be found in more than 25% of
-    // the frames where it is predicted visible and, after one keyframe, be seen by three keyframes.
+    // Sec. VI-B: in its first three keyframes a point needs >25% found/visible, and three observers after one.
     const MapConfig &cfg = map.config;
     int culled = 0;
     std::vector<int> keep;
@@ -722,8 +795,8 @@ void updateCovisibility(Map &map, int keyframeId) {
     }
 
     for (const auto &[otherId, w] : kf.covisibilityWeights)
-        map.keyframes.at(otherId).covisibilityWeights.erase(keyframeId);
-    kf.covisibilityWeights.clear();
+        if (counter.count(otherId) == 0) map.keyframes.at(otherId).covisibilityWeights.erase(keyframeId);
+    kf.covisibilityWeights = counter;
     if (counter.empty()) return;
 
     int maxCount = 0, maxId = kNone;
@@ -732,14 +805,8 @@ void updateCovisibility(Map &map, int keyframeId) {
             maxCount = count;
             maxId = otherId;
         }
-        if (count >= map.config.covisibilityMinShared) {
-            kf.covisibilityWeights[otherId] = count;
-            map.keyframes.at(otherId).covisibilityWeights[keyframeId] = count;
-        }
-    }
-    if (kf.covisibilityWeights.empty()) {
-        kf.covisibilityWeights[maxId] = maxCount;
-        map.keyframes.at(maxId).covisibilityWeights[keyframeId] = maxCount;
+        // Retain every shared count; strong-neighbor selection is separate.
+        map.keyframes.at(otherId).covisibilityWeights[keyframeId] = count;
     }
     // Spanning tree: a new keyframe hangs from the keyframe sharing most points (Sec. III-E).
     if (kf.parentId < 0 && keyframeId != map.originKeyframeId) {
@@ -748,62 +815,39 @@ void updateCovisibility(Map &map, int keyframeId) {
     }
 }
 
-int triangulateNewLandmarks(Map &map, int keyframeId) {
-    // Sec. VI-C: triangulate unmatched ORB features with the most covisible keyframes.
+int triangulateNewLandmarks(Map &map, int keyframeId, const execution_context &context) {
+    // Sec. VI-C: neighbours run in order, and points are created in pair order, so IDs match in every mode.
     const MapConfig &cfg = map.config;
-    const CameraIntrinsics &cam = map.camera;
     const std::vector<int> neighbors =
         bestCovisibleKeyframes(map, keyframeId, toIndex(cfg.triangulationNeighbors));
-    const double ratioFactor = 1.5 * cfg.scaleFactor;
     int created = 0;
 
     for (int otherId : neighbors) {
         const Keyframe &kf1 = map.keyframes.at(keyframeId);
         const Keyframe &kf2 = map.keyframes.at(otherId);
-        const Vec3 Ow1 = cameraCenter(kf1.T_cw);
-        const Vec3 Ow2 = cameraCenter(kf2.T_cw);
         const double medianDepth = sceneMedianDepth(map, kf2);
-        if (medianDepth <= 0.0 || norm(Ow2 - Ow1) / medianDepth < cfg.minBaselineDepthRatio) continue;
+        if (medianDepth <= 0.0 ||
+            norm(cameraCenter(kf2.T_cw) - cameraCenter(kf1.T_cw)) / medianDepth < cfg.minBaselineDepthRatio)
+            continue;
 
-        const Mat3 F12 = computeF12(kf1, kf2, cam);
-        const auto pairs = searchForTriangulation(map, kf1, kf2, F12);
-        const Mat3 Rwc1 = kf1.T_cw.R.transpose();
-        const Mat3 Rwc2 = kf2.T_cw.R.transpose();
+        const Mat3 F12 = computeF12(kf1, kf2, map.camera);
+        const auto pairs = searchForTriangulation(map, kf1, kf2, F12, context);
+        std::vector<Vec3> points(pairs.size());
+        std::vector<unsigned char> accepted(pairs.size(), 0U);
+        context.parallel_for(pairs.size(), pair_grain,
+                             [&map, &kf1, &kf2, &pairs, &points, &accepted](std::size_t begin, std::size_t end) {
+                                 for (std::size_t p = begin; p < end; ++p)
+                                     accepted[p] = triangulatePair(map, kf1, kf2, pairs[p].first, pairs[p].second,
+                                                                   points[p])
+                                                       ? 1U
+                                                       : 0U;
+                             });
 
-        for (const auto &[i1, i2] : pairs) {
+        for (std::size_t p = 0; p < pairs.size(); ++p) {
+            const auto [i1, i2] = pairs[p];
+            if (accepted[p] == 0U) continue;
             if (resolveLandmarkId(map, map.keyframes.at(keyframeId).landmarkIds[toIndex(i1)]) >= 0) continue;
-            const Keypoint &kp1 = keypointOf(kf1, i1);
-            const Keypoint &kp2 = keypointOf(kf2, i2);
-            const Vec3 xn1 = makeVec3((kp1.u - cam.cx) / cam.fx, (kp1.v - cam.cy) / cam.fy, 1.0);
-            const Vec3 xn2 = makeVec3((kp2.u - cam.cx) / cam.fx, (kp2.v - cam.cy) / cam.fy, 1.0);
-            const Vec3 ray1 = Rwc1 * xn1;
-            const Vec3 ray2 = Rwc2 * xn2;
-            const double cosParallax = dot(ray1, ray2) / (norm(ray1) * norm(ray2));
-            if (!(cosParallax > 0.0 && cosParallax < cfg.maxParallaxCos)) continue;
-
-            Vec3 X;
-            if (!triangulateDLT(xn1, xn2, kf1.T_cw, kf2.T_cw, X)) continue;
-            const Vec3 x1 = transformPoint(kf1.T_cw, X);
-            const Vec3 x2 = transformPoint(kf2.T_cw, X);
-            if (x1[2] <= 0.0 || x2[2] <= 0.0) continue;
-
-            auto reprojectionOk = [&](const Vec3 &xc, const Keypoint &kp) {
-                const double eu = cam.fx * xc[0] / xc[2] + cam.cx - kp.u;
-                const double ev = cam.fy * xc[1] / xc[2] + cam.cy - kp.v;
-                return eu * eu + ev * ev <= cfg.chi2Mono * map.levelSigma2[toIndex(kp.octave)];
-            };
-            if (!reprojectionOk(x1, kp1) || !reprojectionOk(x2, kp2)) continue;
-
-            // Scale consistency between the distance ratio and the pyramid level ratio.
-            const double dist1 = norm(X - Ow1);
-            const double dist2 = norm(X - Ow2);
-            if (dist1 == 0.0 || dist2 == 0.0) continue;
-            const double ratioDist = dist2 / dist1;
-            const double ratioOctave =
-                map.scaleFactors[toIndex(kp1.octave)] / map.scaleFactors[toIndex(kp2.octave)];
-            if (ratioDist * ratioFactor < ratioOctave || ratioDist > ratioOctave * ratioFactor) continue;
-
-            const int id = newLandmark(map, X, keyframeId, i1);
+            const int id = newLandmark(map, points[p], keyframeId, i1);
             addObservation(map, id, otherId, i2);
             chooseRepresentativeDescriptor(map, id);
             updateNormalAndDepth(map, id);
@@ -814,54 +858,46 @@ int triangulateNewLandmarks(Map &map, int keyframeId) {
 }
 
 int fuseLandmarksIntoKeyframe(Map &map, int keyframeId, const std::vector<int> &landmarkIds,
-                              double radiusFactor, bool checkReprojection, bool preferIncoming) {
-    const CameraIntrinsics &cam = map.camera;
-    int fused = 0;
-    for (int slot : landmarkIds) {
-        const int id = resolveLandmarkId(map, slot);
-        if (id < 0) continue;
+                              double radiusFactor, bool checkReprojection, bool preferIncoming,
+                              const execution_context &context) {
+    // Parallel search, serial apply in slot order; slots changed earlier in this pass are searched again.
+    std::vector<fusion_match_t> matches(landmarkIds.size());
+    {
         const Keyframe &kf = map.keyframes.at(keyframeId);
-        const Landmark &lm = map.landmarks.at(id);
-        if (lm.observations.count(keyframeId) != 0) continue;
+        context.parallel_for(landmarkIds.size(), fusion_grain,
+                             [&map, &kf, &landmarkIds, &matches, radiusFactor, checkReprojection](std::size_t begin,
+                                                                                                std::size_t end) {
+                                 for (std::size_t s = begin; s < end; ++s)
+                                     matches[s] = searchFusionMatch(map, kf, landmarkIds[s], radiusFactor,
+                                                                    checkReprojection);
+                             });
+    }
 
-        double u = 0.0, v = 0.0;
-        if (!project(transformPoint(kf.T_cw, lm.position), cam, u, v)) continue;
-        const Vec3 PO = lm.position - cameraCenter(kf.T_cw);
-        const double dist = norm(PO);
-        if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) continue;
-        if (dot(PO, lm.normal) < 0.5 * dist) continue;
+    int fused = 0;
+    std::set<int> changed;
+    for (std::size_t s = 0; s < landmarkIds.size(); ++s) {
+        fusion_match_t match = matches[s];
+        const int current = resolveLandmarkId(map, landmarkIds[s]);
+        if (current != match.landmarkId || (current >= 0 && changed.count(current) != 0))
+            match = searchFusionMatch(map, map.keyframes.at(keyframeId), landmarkIds[s], radiusFactor,
+                                      checkReprojection);
+        if (match.landmarkId < 0 || match.keypoint < 0) continue;
 
-        const int level = predictScaleLevel(map, lm, dist);
-        const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
-        int bestDist = 256, bestIdx = kNone;
-        for (int idx : featuresInArea(map, kf, u, v, radius, -1, -1)) {
-            const Keypoint &kp = keypointOf(kf, idx);
-            if (kp.octave < level - 1 || kp.octave > level) continue;
-            if (checkReprojection) {
-                const double eu = u - kp.u, ev = v - kp.v;
-                if ((eu * eu + ev * ev) * map.invLevelSigma2[toIndex(kp.octave)] > map.config.chi2Mono)
-                    continue;
-            }
-            const int d = hammingDistance(lm.descriptor, kf.frame.descriptors[toIndex(idx)]);
-            if (d < bestDist) {
-                bestDist = d;
-                bestIdx = idx;
-            }
-        }
-        if (bestIdx < 0 || bestDist > map.config.descriptorThresholdLow) continue;
-
-        const int existing = resolveLandmarkId(map, kf.landmarkIds[toIndex(bestIdx)]);
+        const int id = match.landmarkId;
+        const int existing = resolveLandmarkId(map, map.keyframes.at(keyframeId).landmarkIds[toIndex(match.keypoint)]);
         if (existing >= 0) {
             if (existing == id) continue;
-            const bool keepExisting =
-                !preferIncoming && map.landmarks.at(existing).observations.size() > lm.observations.size();
+            const bool keepExisting = !preferIncoming && map.landmarks.at(existing).observations.size() >
+                                                             map.landmarks.at(id).observations.size();
             if (keepExisting)
                 replaceLandmark(map, id, existing);
             else
                 replaceLandmark(map, existing, id);
+            changed.insert(existing);
         } else {
-            addObservation(map, id, keyframeId, bestIdx);
+            addObservation(map, id, keyframeId, match.keypoint);
         }
+        changed.insert(id);
         ++fused;
     }
     return fused;
@@ -888,7 +924,7 @@ int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_c
         if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) continue;
         if (dot(PO, lm.normal) < 0.5 * dist) continue;
 
-        const int level = predictScaleLevel(map, lm, dist);
+        const int level = predictScaleLevel(lm, dist);
         const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
         int bestDist = 256, bestIdx = kNone;
         for (int idx : featuresInArea(map, keyframe, u, v, radius, -1, -1)) {
@@ -910,9 +946,8 @@ int searchByProjection(const Map &map, const Keyframe &keyframe, const Pose &T_c
     return added;
 }
 
-int fuseLandmarksInNeighbors(Map &map, int keyframeId) {
-    // Sec. VI-C (end): project the keyframe's points into its neighbours and the neighbours'
-    // points into the keyframe, fusing duplicates (ORB-SLAM LocalMapping::SearchInNeighbors).
+int fuseLandmarksInNeighbors(Map &map, int keyframeId, const execution_context &context) {
+    // Sec. VI-C: fuse points both ways between the keyframe and its neighbours (ORB-SLAM SearchInNeighbors).
     const MapConfig &cfg = map.config;
     std::vector<int> targets;
     std::set<int> targetSet{keyframeId};
@@ -932,7 +967,7 @@ int fuseLandmarksInNeighbors(Map &map, int keyframeId) {
     for (int slot : map.keyframes.at(keyframeId).landmarkIds)
         if (resolveLandmarkId(map, slot) >= 0) ownPoints.push_back(slot);
     for (int t : targets)
-        fused += fuseLandmarksIntoKeyframe(map, t, ownPoints, cfg.fuseRadius, true, false);
+        fused += fuseLandmarksIntoKeyframe(map, t, ownPoints, cfg.fuseRadius, true, false, context);
 
     std::vector<int> candidates;
     std::set<int> seen;
@@ -942,21 +977,28 @@ int fuseLandmarksInNeighbors(Map &map, int keyframeId) {
             if (id >= 0 && seen.insert(id).second) candidates.push_back(id);
         }
     }
-    fused += fuseLandmarksIntoKeyframe(map, keyframeId, candidates, cfg.fuseRadius, true, false);
+    fused += fuseLandmarksIntoKeyframe(map, keyframeId, candidates, cfg.fuseRadius, true, false, context);
 
+    // Each landmark updates only itself, so order is free; each is listed once so no two threads write one.
+    std::vector<int> refreshed;
     for (int slot : map.keyframes.at(keyframeId).landmarkIds) {
         const int id = resolveLandmarkId(map, slot);
-        if (id < 0) continue;
-        chooseRepresentativeDescriptor(map, id);
-        updateNormalAndDepth(map, id);
+        if (id >= 0) refreshed.push_back(id);
     }
+    std::sort(refreshed.begin(), refreshed.end());
+    refreshed.erase(std::unique(refreshed.begin(), refreshed.end()), refreshed.end());
+    context.parallel_for(refreshed.size(), refresh_grain, [&map, &refreshed](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            chooseRepresentativeDescriptor(map, refreshed[i]);
+            updateNormalAndDepth(map, refreshed[i]);
+        }
+    });
     updateCovisibility(map, keyframeId);
     return fused;
 }
 
 int cullKeyframes(Map &map, int currentKeyframeId) {
-    // Sec. VI-E: discard local keyframes whose points are 90% seen by at least three other
-    // keyframes at the same or finer scale.
+    // Sec. VI-E: discard keyframes whose points are 90% seen by three others at the same or finer scale.
     const MapConfig &cfg = map.config;
     int culled = 0;
     for (int kfId : covisibleKeyframes(map, currentKeyframeId)) {

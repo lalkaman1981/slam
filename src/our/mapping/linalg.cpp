@@ -2,67 +2,23 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "linalg.hpp"
+#include "cholesky.hpp"
+#include "execution.hpp"
 
 #include <algorithm>
 #include <numeric>
+#include <limits>
 
 namespace slam {
 
-bool invert3(const Mat3 &a, Mat3 &inverse) {
-    const double c00 = a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1);
-    const double c01 = a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2);
-    const double c02 = a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0);
-    const double det = a(0, 0) * c00 + a(0, 1) * c01 + a(0, 2) * c02;
-    double scale = 0.0;
-    for (double v : a.data)
-        scale = std::max(scale, std::abs(v));
-    if (scale == 0.0 || std::abs(det) <= 1e-14 * scale * scale * scale) return false;
-    const double inv = 1.0 / det;
-    inverse(0, 0) = c00 * inv;
-    inverse(0, 1) = (a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2)) * inv;
-    inverse(0, 2) = (a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1)) * inv;
-    inverse(1, 0) = c01 * inv;
-    inverse(1, 1) = (a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0)) * inv;
-    inverse(1, 2) = (a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2)) * inv;
-    inverse(2, 0) = c02 * inv;
-    inverse(2, 1) = (a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)) * inv;
-    inverse(2, 2) = (a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)) * inv;
-    return true;
-}
+const char *simdBackendName() noexcept { return detail::simdBackend(); }
 
-bool solveCholesky(const DenseMatrix &a, const std::vector<double> &b, std::vector<double> &x) {
-    const std::size_t n = a.rows();
-    if (a.cols() != n || b.size() != n) return false;
-    DenseMatrix l(n, n);
-    for (std::size_t j = 0; j < n; ++j) {
-        double diag = a(j, j);
-        for (std::size_t k = 0; k < j; ++k)
-            diag -= l(j, k) * l(j, k);
-        if (!(diag > 1e-12)) return false;
-        const double ljj = std::sqrt(diag);
-        l(j, j) = ljj;
-        for (std::size_t i = j + 1; i < n; ++i) {
-            double s = a(i, j);
-            for (std::size_t k = 0; k < j; ++k)
-                s -= l(i, k) * l(j, k);
-            l(i, j) = s / ljj;
-        }
-    }
-    // Forward substitution L y = b, then backward L^T x = y.
-    x.assign(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-        double s = b[i];
-        for (std::size_t k = 0; k < i; ++k)
-            s -= l(i, k) * x[k];
-        x[i] = s / l(i, i);
-    }
-    for (std::size_t ii = n; ii-- > 0;) {
-        double s = x[ii];
-        for (std::size_t k = ii + 1; k < n; ++k)
-            s -= l(k, ii) * x[k];
-        x[ii] = s / l(ii, ii);
-    }
-    return true;
+std::expected<std::vector<double>, solve_error_t>
+solveCholesky(const DenseMatrix &a, std::span<const double> b, const execution_context &context) {
+    const auto parallel_rows = [&context](std::size_t count, std::size_t grain, auto rows) {
+        context.parallel_for(count, grain, rows);
+    };
+    return detail::solve_cholesky_blocked(a, b, context.mode(), parallel_rows);
 }
 
 void symmetricEigen(const DenseMatrix &a, std::vector<double> &values, DenseMatrix &vectors) {

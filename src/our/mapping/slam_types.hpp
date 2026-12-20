@@ -1,7 +1,6 @@
 #pragma once
 
-// Compact mapping storage. integration_adapters.hpp converts the upstream
-// feature and tracking structures without modifying either teammate's interface.
+// Compact mapping storage; integration_adapters.hpp converts the teammates' structures to these.
 
 #include <array>
 #include <cstdint>
@@ -11,11 +10,8 @@
 
 namespace slam {
 
-// Mapping implementations share one interface; upstream feature/tracking remain serial.
-enum class ExecutionMode { Serial, SerialSimd, Parallel };
-
-// 256-bit ORB descriptor.
 using Descriptor = std::array<std::uint8_t, 32>;
+static_assert(sizeof(Descriptor) * 8 == 256, "ORB descriptors have 256 bits");
 
 struct Keypoint {
     float u = 0.0f; // pixel coordinates in the original (level 0) image
@@ -38,13 +34,11 @@ struct CameraIntrinsics {
     double cy = 239.5;
     int width = 640;
     int height = 480;
-    // ORB-SLAM2 RGB-D "virtual stereo" baseline times fx (Camera.bf). Used to turn a depth
-    // measurement into a right-image coordinate u_R = u - bf / depth for bundle adjustment.
+    // ORB-SLAM2 RGB-D virtual stereo baseline times fx (Camera.bf); u_R = u - bf / depth.
     double bf = 40.0;
 };
 
-// Converted feature output with depth sampled by person 2's readValidDepth.
-// depths[i] <= 0 means no valid depth for keypoint i.
+// depths[i] <= 0 means no valid depth for keypoint i (sampled by person 2's readValidDepth).
 struct Frame {
     int id = -1;
     double timestamp = 0.0;
@@ -60,7 +54,7 @@ struct TrackingResult {
     std::vector<int> landmarkIds;        // per keypoint: matched inlier landmark id or -1
     std::vector<int> visibleLandmarkIds; // local-map landmarks predicted visible (findVisibleLandmarks)
     int referenceKeyframeId = -1;        // keyframe sharing most landmarks with the frame
-    bool relocalized = false;            // pose came from relocalization in this frame
+    bool relocalized = false;
 };
 
 } // namespace slam

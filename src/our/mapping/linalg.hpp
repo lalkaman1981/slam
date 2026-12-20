@@ -1,81 +1,92 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <expected>
+#include <mdspan>
+#include <span>
 #include <vector>
+
+#include "constant_math.hpp"
+#include "execution_context.hpp"
+#include "execution_mode.hpp"
 
 namespace slam {
 
-// Small fixed-size row-major matrix. Column vectors are Matrix<N, 1>.
+// Fixed-size row-major matrix (column vectors are Matrix<N, 1>); constexpr, checked by static_assert tests.
 template <std::size_t R, std::size_t C> struct Matrix {
     std::array<double, R * C> data{};
 
-    static Matrix identity() {
-        static_assert(R == C, "identity() needs a square matrix");
+    static constexpr Matrix identity()
+        requires(R == C)
+    {
         Matrix m{};
         for (std::size_t i = 0; i < R; ++i)
             m(i, i) = 1.0;
         return m;
     }
 
-    double &operator()(std::size_t r, std::size_t c) { return data[r * C + c]; }
-    double operator()(std::size_t r, std::size_t c) const { return data[r * C + c]; }
-    double &operator[](std::size_t i) { return data[i]; }
-    double operator[](std::size_t i) const { return data[i]; }
+    constexpr double &operator()(std::size_t r, std::size_t c) { return data[r * C + c]; }
+    constexpr double operator()(std::size_t r, std::size_t c) const { return data[r * C + c]; }
+    constexpr double &operator[](std::size_t i) { return data[i]; }
+    constexpr double operator[](std::size_t i) const { return data[i]; }
 
-    Matrix &operator+=(const Matrix &o) {
+    constexpr Matrix &operator+=(const Matrix &o) {
         for (std::size_t i = 0; i < R * C; ++i)
             data[i] += o.data[i];
         return *this;
     }
-    Matrix &operator-=(const Matrix &o) {
+    constexpr Matrix &operator-=(const Matrix &o) {
         for (std::size_t i = 0; i < R * C; ++i)
             data[i] -= o.data[i];
         return *this;
     }
-    Matrix &operator*=(double s) {
+    constexpr Matrix &operator*=(double s) {
         for (double &v : data)
             v *= s;
         return *this;
     }
 
-    [[nodiscard]] Matrix<C, R> transpose() const {
+    [[nodiscard]] constexpr Matrix<C, R> transpose() const {
         Matrix<C, R> out{};
         for (std::size_t r = 0; r < R; ++r)
             for (std::size_t c = 0; c < C; ++c)
                 out(c, r) = (*this)(r, c);
         return out;
     }
+
+    constexpr bool operator==(const Matrix &) const = default;
 };
 
-template <std::size_t R, std::size_t C> Matrix<R, C> operator+(Matrix<R, C> a, const Matrix<R, C> &b) {
+template <std::size_t R, std::size_t C> constexpr Matrix<R, C> operator+(Matrix<R, C> a, const Matrix<R, C> &b) {
     a += b;
     return a;
 }
 
-template <std::size_t R, std::size_t C> Matrix<R, C> operator-(Matrix<R, C> a, const Matrix<R, C> &b) {
+template <std::size_t R, std::size_t C> constexpr Matrix<R, C> operator-(Matrix<R, C> a, const Matrix<R, C> &b) {
     a -= b;
     return a;
 }
 
-template <std::size_t R, std::size_t C> Matrix<R, C> operator-(Matrix<R, C> a) {
+template <std::size_t R, std::size_t C> constexpr Matrix<R, C> operator-(Matrix<R, C> a) {
     a *= -1.0;
     return a;
 }
 
-template <std::size_t R, std::size_t C> Matrix<R, C> operator*(Matrix<R, C> a, double s) {
+template <std::size_t R, std::size_t C> constexpr Matrix<R, C> operator*(Matrix<R, C> a, double s) {
     a *= s;
     return a;
 }
 
-template <std::size_t R, std::size_t C> Matrix<R, C> operator*(double s, Matrix<R, C> a) {
+template <std::size_t R, std::size_t C> constexpr Matrix<R, C> operator*(double s, Matrix<R, C> a) {
     a *= s;
     return a;
 }
 
 template <std::size_t R, std::size_t K, std::size_t C>
-Matrix<R, C> operator*(const Matrix<R, K> &a, const Matrix<K, C> &b) {
+constexpr Matrix<R, C> operator*(const Matrix<R, K> &a, const Matrix<K, C> &b) {
     Matrix<R, C> out{};
     for (std::size_t r = 0; r < R; ++r)
         for (std::size_t k = 0; k < K; ++k) {
@@ -96,7 +107,7 @@ using Mat6 = Matrix<6, 6>;
 using Mat36 = Matrix<3, 6>;
 using Mat63 = Matrix<6, 3>;
 
-inline Vec3 makeVec3(double x, double y, double z) {
+constexpr Vec3 makeVec3(double x, double y, double z) {
     Vec3 v;
     v[0] = x;
     v[1] = y;
@@ -104,22 +115,22 @@ inline Vec3 makeVec3(double x, double y, double z) {
     return v;
 }
 
-template <std::size_t N> double dot(const Matrix<N, 1> &a, const Matrix<N, 1> &b) {
-    double s = 0.0;
-    for (std::size_t i = 0; i < N; ++i)
-        s += a[i] * b[i];
-    return s;
+// C++26 binding pack; the fold starts at 0.0 and adds terms in index order, so the sum is fixed.
+template <std::size_t N> constexpr double dot(const Matrix<N, 1> &a, const Matrix<N, 1> &b) {
+    const auto &[... x] = a.data;
+    const auto &[... y] = b.data;
+    return (0.0 + ... + (x * y));
 }
 
-template <std::size_t N> double squaredNorm(const Matrix<N, 1> &a) { return dot(a, a); }
+template <std::size_t N> constexpr double squaredNorm(const Matrix<N, 1> &a) { return dot(a, a); }
 
-template <std::size_t N> double norm(const Matrix<N, 1> &a) { return std::sqrt(dot(a, a)); }
+template <std::size_t N> constexpr double norm(const Matrix<N, 1> &a) { return square_root(dot(a, a)); }
 
-inline Vec3 cross(const Vec3 &a, const Vec3 &b) {
+constexpr Vec3 cross(const Vec3 &a, const Vec3 &b) {
     return makeVec3(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
 }
 
-inline Mat3 skew(const Vec3 &v) {
+constexpr Mat3 skew(const Vec3 &v) {
     Mat3 m{};
     m(0, 1) = -v[2];
     m(0, 2) = v[1];
@@ -130,48 +141,98 @@ inline Mat3 skew(const Vec3 &v) {
     return m;
 }
 
-// Writes block b into m starting at (r0, c0).
 template <std::size_t BR, std::size_t BC, std::size_t R, std::size_t C>
-void setBlock(Matrix<R, C> &m, std::size_t r0, std::size_t c0, const Matrix<BR, BC> &b) {
+constexpr void setBlock(Matrix<R, C> &m, std::size_t r0, std::size_t c0, const Matrix<BR, BC> &b) {
     for (std::size_t r = 0; r < BR; ++r)
         for (std::size_t c = 0; c < BC; ++c)
             m(r0 + r, c0 + c) = b(r, c);
 }
 
-// Inverse of a general 3x3 matrix. Returns false when it is (numerically) singular.
-bool invert3(const Mat3 &a, Mat3 &inverse);
+// Why a solve failed; index is the column or row where it stopped.
+enum class solve_failure_t {
+    dimension_mismatch,    // the matrix is not square or the right-hand side has another size
+    non_finite_input,      // a diagonal entry or right-hand side entry is NaN or infinite (index: row)
+    not_positive_definite, // a pivot is at or below the tolerance (index: column)
+    singular,              // invert3: the determinant is negligible against the entries
+    non_finite_result,     // an intermediate value overflowed (index: row)
+};
 
-// Row-major dynamic matrix used for the reduced camera system and the pose graph.
+struct solve_error_t {
+    solve_failure_t reason;
+    std::size_t index;
+
+    constexpr bool operator==(const solve_error_t &) const = default;
+};
+
+[[nodiscard]] constexpr std::expected<Mat3, solve_error_t> invert3(const Mat3 &a) {
+    const double c00 = a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1);
+    const double c01 = a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2);
+    const double c02 = a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0);
+    const double det = a(0, 0) * c00 + a(0, 1) * c01 + a(0, 2) * c02;
+    double scale = 0.0;
+    for (double v : a.data)
+        scale = std::max(scale, absolute(v));
+    if (scale == 0.0 || absolute(det) <= 1e-14 * scale * scale * scale) {
+        return std::unexpected(solve_error_t{solve_failure_t::singular, 0});
+    }
+    const double inv = 1.0 / det;
+    Mat3 inverse;
+    inverse(0, 0) = c00 * inv;
+    inverse(0, 1) = (a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2)) * inv;
+    inverse(0, 2) = (a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1)) * inv;
+    inverse(1, 0) = c01 * inv;
+    inverse(1, 1) = (a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0)) * inv;
+    inverse(1, 2) = (a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2)) * inv;
+    inverse(2, 0) = c02 * inv;
+    inverse(2, 1) = (a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)) * inv;
+    inverse(2, 2) = (a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)) * inv;
+    return inverse;
+}
+
+// Row-major dynamic matrix for the reduced camera system and pose graph (std::mdspan layout_right).
 class DenseMatrix {
   public:
-    DenseMatrix() = default;
-    DenseMatrix(std::size_t rows, std::size_t cols, double value = 0.0)
-        : nRows(rows), nCols(cols), values(rows * cols, value) {}
+    using extents_t = std::dextents<std::size_t, 2>;
+    using mapping_t = std::layout_right::mapping<extents_t>;
 
-    [[nodiscard]] std::size_t rows() const { return nRows; }
-    [[nodiscard]] std::size_t cols() const { return nCols; }
+    constexpr DenseMatrix() = default;
+    constexpr DenseMatrix(std::size_t rows, std::size_t cols)
+        : mapping_m(extents_t(rows, cols)), values_m(rows * cols, 0.0) {}
 
-    double &operator()(std::size_t r, std::size_t c) { return values[r * nCols + c]; }
-    double operator()(std::size_t r, std::size_t c) const { return values[r * nCols + c]; }
+    [[nodiscard]] constexpr std::size_t rows() const { return mapping_m.extents().extent(0); }
+    [[nodiscard]] constexpr std::size_t cols() const { return mapping_m.extents().extent(1); }
+
+    constexpr double &operator()(std::size_t r, std::size_t c) { return values_m[mapping_m(r, c)]; }
+    constexpr double operator()(std::size_t r, std::size_t c) const { return values_m[mapping_m(r, c)]; }
+
+    [[nodiscard]] constexpr std::mdspan<double, extents_t> view() {
+        return std::mdspan<double, extents_t>(values_m.data(), mapping_m);
+    }
+    [[nodiscard]] constexpr std::mdspan<const double, extents_t> view() const {
+        return std::mdspan<const double, extents_t>(values_m.data(), mapping_m);
+    }
+
+    [[nodiscard]] constexpr std::span<const double> row(std::size_t r) const {
+        return std::span<const double>(values_m).subspan(mapping_m(r, 0), cols());
+    }
 
     template <std::size_t BR, std::size_t BC>
-    void addBlock(std::size_t r0, std::size_t c0, const Matrix<BR, BC> &b) {
+    constexpr void addBlock(std::size_t r0, std::size_t c0, const Matrix<BR, BC> &b) {
         for (std::size_t r = 0; r < BR; ++r)
             for (std::size_t c = 0; c < BC; ++c)
                 (*this)(r0 + r, c0 + c) += b(r, c);
     }
 
   private:
-    std::size_t nRows = 0;
-    std::size_t nCols = 0;
-    std::vector<double> values;
+    mapping_t mapping_m{};
+    std::vector<double> values_m;
 };
 
-// Solves a x = b for symmetric positive definite a (Cholesky). Returns false if a is not SPD.
-bool solveCholesky(const DenseMatrix &a, const std::vector<double> &b, std::vector<double> &x);
+// Solves a x = b from the lower triangle of SPD a; Parallel gives the same result as Serial.
+[[nodiscard]] std::expected<std::vector<double>, solve_error_t>
+solveCholesky(const DenseMatrix &a, std::span<const double> b, const execution_context &context);
 
-// Cyclic Jacobi eigen decomposition of a symmetric matrix.
-// Eigenvalues are sorted ascending; column k of `vectors` is the eigenvector of values[k].
+// Cyclic Jacobi eigen decomposition; values ascending, column k of vectors is the eigenvector of values[k].
 void symmetricEigen(const DenseMatrix &a, std::vector<double> &values, DenseMatrix &vectors);
 
 } // namespace slam
