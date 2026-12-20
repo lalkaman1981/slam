@@ -26,12 +26,12 @@ double chi2Threshold(const BAProblem &p, const BAObservation &obs) {
 
 // Huber kernel on the squared error, as g2o::RobustKernelHuber with delta^2 = threshold.
 double robustCost(double chi2, double delta2, bool robust) {
-    if (!robust || chi2 <= delta2) return chi2;
+    if (!robust || chi2 <= delta2) [[likely]] return chi2;
     return 2.0 * std::sqrt(chi2 * delta2) - delta2;
 }
 
 double robustWeight(double chi2, double delta2, bool robust) {
-    if (!robust || chi2 <= delta2) return 1.0;
+    if (!robust || chi2 <= delta2) [[likely]] return 1.0;
     return std::sqrt(delta2 / chi2);
 }
 
@@ -82,7 +82,7 @@ observation_layout_t makeObservationLayout(const BAProblem &problem) {
     poseEntries.reserve(problem.observations.size());
     for (std::size_t k = 0; k < problem.observations.size(); ++k) {
         const BAObservation &obs = problem.observations[k];
-        if (!obs.active) continue;
+        if (!obs.active) [[unlikely]] continue;
         pointEntries.emplace_back(obs.pointIndex, k);
         if (!problem.fixedPose[obs.poseIndex]) poseEntries.emplace_back(obs.poseIndex, k);
     }
@@ -114,7 +114,7 @@ double evaluateCost(const BAProblem &problem, bool robust, const execution_conte
     double cost = 0.0;
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         const BAObservation &obs = problem.observations[k];
-        if (obs.active) cost += robustCost(residuals[k].chi2, chi2Threshold(problem, obs), robust);
+        if (obs.active) [[likely]] cost += robustCost(residuals[k].chi2, chi2Threshold(problem, obs), robust);
     }
     return cost;
 }
@@ -193,7 +193,7 @@ bool solveSchur(const BAProblem &problem, const observation_layout_t &layout, co
                              for (std::size_t j = begin; j < end; ++j) {
                                  const auto inverse = invert3(ne.C[j] + damp3);
                                  invertible[j] = inverse.has_value() ? 1U : 0U;
-                                 if (inverse) Cinv[j] = *inverse;
+                                 if (inverse) [[likely]] Cinv[j] = *inverse;
                              }
                          });
     if (std::find(invertible.begin(), invertible.end(), 0U) != invertible.end()) return false;
@@ -302,7 +302,7 @@ void evaluateObservationPair(const Pose &poseA, const Pose &poseB, const Vec3 &p
     outA.inFront = depths[0] > 0.0;
     outB.inFront = depths[1] > 0.0;
     for (double &z : depths)
-        if (std::abs(z) < 1e-9) z = 1e-9;
+        if (std::abs(z) < 1e-9) [[unlikely]] z = 1e-9;
     const Double2 iz = Double2(1.0) / Double2(depths[0], depths[1]);
     const Double2 u = Double2(camera.fx) * xyz[0] * iz + Double2(camera.cx);
     const Double2 v = Double2(camera.fy) * xyz[1] * iz + Double2(camera.cy);
@@ -498,7 +498,7 @@ BAProblem buildLocalBAProblem(const Map &map, int keyframeId) {
         problem.points.push_back(lm.position);
         for (const auto &[kfId, idx] : lm.observations) {
             const auto it = poseIndex.find(kfId);
-            if (it == poseIndex.end()) continue;
+            if (it == poseIndex.end()) [[unlikely]] continue;
             const Keyframe &kf = map.keyframes.at(kfId);
             const Keypoint &kp = kf.frame.keypoints[static_cast<std::size_t>(idx)];
             const float depth = kf.frame.depths[static_cast<std::size_t>(idx)];
@@ -539,7 +539,7 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         BAObservation &obs = problem.observations[k];
         if (!std::isfinite(residuals[k].chi2) || residuals[k].chi2 > chi2Threshold(problem, obs) ||
-            !residuals[k].inFront)
+            !residuals[k].inFront) [[unlikely]]
             obs.active = false;
     }
     result.finalCost = optimizeBAProblem(problem, map.config.baSecondIterations, true, context);
@@ -549,7 +549,7 @@ BAResult localBundleAdjustment(Map &map, int keyframeId, const execution_context
     for (std::size_t k = 0; k < residuals.size(); ++k) {
         const BAObservation &obs = problem.observations[k];
         if (!obs.active || !std::isfinite(residuals[k].chi2) ||
-            residuals[k].chi2 > chi2Threshold(problem, obs) || !residuals[k].inFront)
+            residuals[k].chi2 > chi2Threshold(problem, obs) || !residuals[k].inFront) [[unlikely]]
             outliers.emplace_back(obs.landmarkId, obs.keyframeId);
     }
     for (const auto &[landmarkId, kfId] : outliers) {

@@ -46,7 +46,7 @@ target_compile_features(bench_slam PUBLIC cxx_std_26)
 
 # operation -> variants
 set(BENCH_OPERATIONS features pose mapping pipeline)
-set(BENCH_VARIANTS_features serial opencv)
+set(BENCH_VARIANTS_features serial opencv parallel)
 set(BENCH_VARIANTS_pose serial opencv)
 set(BENCH_VARIANTS_mapping serial simd parallel opencv)
 set(BENCH_VARIANTS_pipeline serial parallel opencv)

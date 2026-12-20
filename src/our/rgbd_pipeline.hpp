@@ -3,6 +3,7 @@
 #include "pose_estimation.hpp"
 #include "mapping/integration_adapters.hpp"
 #include "mapping/map_pipeline.hpp"
+#include "pipeline_threads.hpp"
 
 #include <cstddef>
 #include <map>
@@ -20,9 +21,12 @@ struct PipelineConfig {
         config.minTrackedPoints = 15;
         return config;
     }();
-    ExecutionMode mode = ExecutionMode::Serial; // picks the mapping implementation; upstream stays serial
-    // Parallel-mode threads including the caller; 0 means default_thread_count(), other modes accept 0 or 1.
-    std::size_t threads = 0;
+    // Serial: scalar extraction, one thread; SerialSimd: NEON, one thread; Parallel: a pool per part.
+    ExecutionMode mode = ExecutionMode::Serial;
+    // Parallel-mode threads per pool, caller included; 0 takes split_pipeline_threads().
+    std::size_t threads = 0; // mapping pool
+    std::size_t featureThreads = 0;
+    std::size_t relocalizationThreads = 0;
     int maxFeatures = 1000;
     size_t relocalizationCandidates = 5;
 };
@@ -37,7 +41,8 @@ struct PipelineResult {
     Pose T_cw;
     MapUpdateResult mapping;
     double featureSeconds = 0.0;
-    double trackingSeconds = 0.0;
+    double trackingSeconds = 0.0;       // includes relocalizationSeconds
+    double relocalizationSeconds = 0.0;
     double mappingSeconds = 0.0;
 };
 
@@ -47,6 +52,7 @@ class RgbdPipeline {
     explicit RgbdPipeline(const PipelineConfig &config = {});
     PipelineResult process(const cv::Mat &image, const cv::Mat &depth, double timestamp);
     const Map &map() const { return map_; }
+    const pipeline_threads_t &threads() const { return threads_; }
 
   private:
     Pose recordedPose(size_t index) const;
@@ -54,7 +60,9 @@ class RgbdPipeline {
                                 const std::vector<int> &seedIds, bool relocalized);
 
     PipelineConfig config_;
-    std::unique_ptr<execution_context> context_; // owns the mapping threads; keeps the class movable
+    pipeline_threads_t threads_;
+    std::unique_ptr<execution_context> context_;               // map pool; the pointer keeps the class movable
+    std::unique_ptr<execution_context> relocalizationContext_;
     Map map_;
     int nextFrameId_ = 0;
     std::optional<double> lastTimestamp_;

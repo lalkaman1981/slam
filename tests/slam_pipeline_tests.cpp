@@ -36,7 +36,7 @@ struct PlaneSequence {
     cv::Mat image(int shift) const { return texture(cv::Rect(32 - shift, 0, width, height)).clone(); }
 };
 
-// threads: 0 selects default_thread_count() in parallel mode.
+// threads: 0 uses split_pipeline_threads() in parallel mode.
 slam::PipelineConfig configuration(slam::ExecutionMode mode, std::size_t threads) {
     slam::PipelineConfig config;
     config.threads = threads;

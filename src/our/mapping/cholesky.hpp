@@ -43,7 +43,7 @@ constexpr bool cholesky_row_block(const DenseMatrix &a, DenseMatrix &l, std::siz
     const auto lv = l.view();
     for (std::size_t j = j0; j < j1; ++j) {
         const double s = a(i, j) - innerProduct(l.row(i).first(j), l.row(j).first(j), mode);
-        if (!is_finite(s)) {
+        if (!is_finite(s)) [[unlikely]] {
             return false;
         }
         lv[i, j] = s / lv[j, j];
@@ -60,7 +60,7 @@ solve_cholesky_blocked(const DenseMatrix &a, std::span<const double> b, Executio
     }
     double scale = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (!is_finite(a(i, i)) || !is_finite(b[i])) {
+        if (!is_finite(a(i, i)) || !is_finite(b[i])) [[unlikely]] {
             return std::unexpected(solve_error_t{solve_failure_t::non_finite_input, i});
         }
         scale = std::max(scale, absolute(a(i, i)));
@@ -73,12 +73,12 @@ solve_cholesky_blocked(const DenseMatrix &a, std::span<const double> b, Executio
         for (std::size_t j = j0; j < j1; ++j) {
             const auto prefix = l.row(j).first(j);
             const double diag = a(j, j) - innerProduct(prefix, prefix, mode);
-            if (!is_finite(diag) || diag <= tolerance) {
+            if (!is_finite(diag) || diag <= tolerance) [[unlikely]] {
                 return std::unexpected(solve_error_t{solve_failure_t::not_positive_definite, j});
             }
             lv[j, j] = square_root(diag);
             for (std::size_t i = j + 1; i < j1; ++i) {
-                if (!cholesky_row_block(a, l, i, j, j + 1, mode)) {
+                if (!cholesky_row_block(a, l, i, j, j + 1, mode)) [[unlikely]] {
                     return std::unexpected(solve_error_t{solve_failure_t::non_finite_result, i});
                 }
             }
@@ -104,7 +104,7 @@ solve_cholesky_blocked(const DenseMatrix &a, std::span<const double> b, Executio
     for (std::size_t i = 0; i < n; ++i) {
         const double s = b[i] - innerProduct(l.row(i).first(i), std::span<const double>(x).first(i), mode);
         x[i] = s / lv[i, i];
-        if (!is_finite(x[i])) {
+        if (!is_finite(x[i])) [[unlikely]] {
             return std::unexpected(solve_error_t{solve_failure_t::non_finite_result, i});
         }
     }
@@ -113,7 +113,7 @@ solve_cholesky_blocked(const DenseMatrix &a, std::span<const double> b, Executio
         for (std::size_t k = ii + 1; k < n; ++k)
             s -= lv[k, ii] * x[k];
         x[ii] = s / lv[ii, ii];
-        if (!is_finite(x[ii])) {
+        if (!is_finite(x[ii])) [[unlikely]] {
             return std::unexpected(solve_error_t{solve_failure_t::non_finite_result, ii});
         }
     }

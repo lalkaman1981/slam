@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -16,6 +18,7 @@
 
 #include "execution_context.hpp"
 #include "execution_mode.hpp"
+#include "pipeline_threads.hpp"
 #include "pose_estimation.hpp"
 
 #ifdef BENCH_OPENCV
@@ -25,9 +28,7 @@
 
 // every operation is built once per variant (see bench/CMakeLists.txt):
 // <op>_serial, <op>_simd and <op>_parallel run our code in that execution mode, <op>_opencv
-// runs the OpenCV counterpart. BENCHMARK.md lists how the methods differ. The parallel
-// variant creates its execution_context (the thread pool) before the timer starts, as the
-// pipeline does once per run.
+// runs the OpenCV counterpart. BENCHMARK.md lists how the methods differ.
 #if defined(BENCH_SIMD)
 constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::SerialSimd;
 #elif defined(BENCH_PARALLEL)
@@ -36,10 +37,32 @@ constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::Parallel;
 constexpr slam::ExecutionMode bench_mode = slam::ExecutionMode::Serial;
 #endif
 
+// serial: scalar extractor on one thread; parallel: NEON with the pipeline's feature-thread share
+inline OrbParams bench_orb_params(int top_k) {
+    OrbParams params;
+    params.top_k = top_k;
+#if defined(BENCH_PARALLEL)
+    params.threads = static_cast<int>(
+        slam::split_pipeline_threads(std::max(1U, std::thread::hardware_concurrency())).features);
+#else
+    params.use_simd = false;
+    params.threads = 1;
+#endif
+    return params;
+}
+
 // results go here after the measurement, so the compiler cannot drop the measured work
 inline long long sink = 0;
 
 inline long long micro(double value) { return static_cast<long long>(value * 1e6); }
+
+// starts the extractor pool before the timer (parallel variant only)
+inline void start_extractor_pool([[maybe_unused]] const cv::Mat& gray) {
+#if defined(BENCH_PARALLEL)
+    const cv::Mat crop = gray(cv::Rect(0, 0, std::min(gray.cols, 256), std::min(gray.rows, 256))).clone();
+    sink = sink + static_cast<long long>(extractFeatures(crop, bench_orb_params(1000)).size());
+#endif
+}
 
 #ifdef BENCH_OPENCV
 // cv::estimateAffine3D fits a 12-dof affine; its 3x3 part is projected to the closest

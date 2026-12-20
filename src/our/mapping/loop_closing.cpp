@@ -235,9 +235,16 @@ std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_co
         map.consistentGroups.clear();
         return {};
     }
+    std::vector<double> neighbourScores(neighbours.size());
+    context.parallel_for(neighbours.size(), candidate_grain,
+                         [&map, &kf, &neighbours, &neighbourScores](std::size_t begin, std::size_t end) {
+                             for (std::size_t i = begin; i < end; ++i)
+                                 neighbourScores[i] =
+                                     scoreKeyframeSimilarity(kf.frame, map.keyframes.at(neighbours[i]).frame);
+                         });
     double minScore = 1.0;
-    for (int n : neighbours)
-        minScore = std::min(minScore, scoreKeyframeSimilarity(kf.frame, map.keyframes.at(n).frame));
+    for (double score : neighbourScores)
+        minScore = std::min(minScore, score);
 
     // Brute-force "database" query over older keyframes not connected to the current one.
     std::set<int> connected{keyframeId};

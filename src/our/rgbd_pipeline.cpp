@@ -7,6 +7,7 @@
 #include <cmath>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace slam {
 namespace {
@@ -24,14 +25,31 @@ PipelineConfig checkedConfig(const PipelineConfig &config) {
     // The pyramid matches person 1's extractor at compile time (integration_adapters.cpp).
     return config;
 }
-std::unique_ptr<execution_context> makeContext(const PipelineConfig &config) {
-    if (config.threads == 0U) return std::make_unique<execution_context>(config.mode);
-    return std::make_unique<execution_context>(config.mode, config.threads);
+pipeline_threads_t poolThreads(const PipelineConfig &config) {
+    if (config.mode != ExecutionMode::Parallel) {
+        if (config.threads > 1U || config.featureThreads > 1U || config.relocalizationThreads > 1U)
+            throw std::invalid_argument("Only parallel mode can use more than one thread per pool");
+        return {1U, 1U, 1U};
+    }
+    const pipeline_threads_t split = split_pipeline_threads(std::max(1U, std::thread::hardware_concurrency()));
+    return {config.featureThreads == 0U ? split.features : config.featureThreads,
+            config.relocalizationThreads == 0U ? split.relocalization : config.relocalizationThreads,
+            config.threads == 0U ? split.mapping : config.threads};
+}
+::OrbParams extractorParams(const PipelineConfig &config, std::size_t threads) {
+    ::OrbParams params;
+    params.top_k = config.maxFeatures;
+    params.use_simd = config.mode != ExecutionMode::Serial;
+    params.threads = static_cast<int>(threads);
+    return params;
 }
 } // namespace
 
 RgbdPipeline::RgbdPipeline(const PipelineConfig &config)
-    : config_(checkedConfig(config)), context_(makeContext(config_)),
+    : config_(checkedConfig(config)), threads_(poolThreads(config_)),
+      context_(std::make_unique<execution_context>(config_.mode, threads_.mapping, "map worker")),
+      relocalizationContext_(
+          std::make_unique<execution_context>(config_.mode, threads_.relocalization, "track worker")),
       map_(createMap(config_.camera, config_.mapping)) {}
 
 Pose RgbdPipeline::recordedPose(size_t index) const {
@@ -131,7 +149,8 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
     auto start = Clock::now();
     ::Frame frame = [&] {
         ZoneScopedN("stage: extract");
-        return ::Frame{::extractFeatures(::prepare_image(image), config_.maxFeatures), depth.clone()};
+        return ::Frame{::extractFeatures(::prepare_image(image), extractorParams(config_, threads_.features)),
+                       depth.clone()};
     }();
     result.features = frame.features.size();
     const auto mapped = toMappingFrame(frame, nextFrameId_++, timestamp, map_.camera);
@@ -154,11 +173,21 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
         }
         if (pose.status == TrackingStatus::LOST) {
             ZoneScopedN("relocalize");
+            const auto relocalizationStart = Clock::now();
             std::vector<std::pair<double, int>> scores;
+            std::vector<const ::Frame *> cachedFrames;
             for (const auto &[id, cached] : keyframeImages_) {
-                if (!map_.keyframes.at(id).bad)
-                    scores.emplace_back(::score_keyframe_similarity(frame.features, cached.features), id);
+                if (!map_.keyframes.at(id).bad) {
+                    scores.emplace_back(0.0, id);
+                    cachedFrames.push_back(&cached);
+                }
             }
+            // Each keyframe's score goes to its own slot, so the ranking below is the same for any thread count.
+            relocalizationContext_->parallel_for(
+                scores.size(), 1, [&scores, &cachedFrames, &frame](std::size_t begin, std::size_t end) {
+                    for (std::size_t i = begin; i < end; ++i)
+                        scores[i].first = ::score_keyframe_similarity(frame.features, cachedFrames[i]->features);
+                });
             std::sort(scores.begin(), scores.end(), [](const auto &a, const auto &b) {
                 return a.first > b.first || (a.first == b.first && a.second < b.second);
             });
@@ -179,6 +208,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
                 for (const auto &[ref, current] : recovered.inlierMatches)
                     seedIds.at(current) = map_.keyframes.at(id).landmarkIds.at(ref);
             }
+            result.relocalizationSeconds = secondsSince(relocalizationStart);
         }
         result.inliers = pose.inlierMatches.size();
         if (pose.status == TrackingStatus::OK)

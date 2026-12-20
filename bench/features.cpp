@@ -26,9 +26,10 @@ long long run(const std::string& input) {
 
     sink = sink + static_cast<long long>(keypoints1.size() + keypoints2.size() + matches.size());
 #else
+    start_extractor_pool(first);
     auto start_time = get_current_time_fenced();
-    const auto features1 = extractFeatures(first, 1000);
-    const auto features2 = extractFeatures(second, 1000);
+    const auto features1 = extractFeatures(first, bench_orb_params(1000));
+    const auto features2 = extractFeatures(second, bench_orb_params(1000));
     const auto matches = match_frames(features1, features2);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;

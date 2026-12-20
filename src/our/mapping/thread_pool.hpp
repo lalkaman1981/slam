@@ -30,6 +30,8 @@ class join_threads {
 class thread_pool {
   public:
     explicit thread_pool(std::size_t worker_count);
+    // thread_name labels the workers in a profiler; it must outlive the pool (a string literal).
+    thread_pool(std::size_t worker_count, const char *thread_name);
     thread_pool(const thread_pool &) = delete("workers point to this pool");
     thread_pool &operator=(const thread_pool &) = delete("workers point to this pool");
     thread_pool(thread_pool &&) = delete("workers point to this pool");
@@ -49,10 +51,12 @@ class thread_pool {
     }
 
     [[nodiscard]] std::size_t worker_count() const noexcept;
+    [[nodiscard]] const char *thread_name() const noexcept;
 
   private:
     void worker_thread();
 
+    const char *thread_name_m;
     std::mutex queue_mutex_m;
     std::condition_variable queue_ready_m;
     std::deque<std::packaged_task<void()>> work_queue_m; // guarded by queue_mutex_m

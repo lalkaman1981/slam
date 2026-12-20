@@ -127,7 +127,7 @@ std::vector<std::pair<int, int>> searchForTriangulation(const Map &map, const Ke
             for (std::size_t i2 = 0; i2 < kf2.frame.keypoints.size(); ++i2) {
                 if (used2[i2] != 0U) continue;
                 const int dist = hammingDistance(kf1.frame.descriptors[i1], kf2.frame.descriptors[i2]);
-                if (dist > threshold) continue;
+                if (dist > threshold) [[likely]] continue;
                 const Keypoint &kp2 = kf2.frame.keypoints[i2];
                 const bool stereo2 = kf2.frame.depths[i2] > 0.0f;
                 if (!stereo1 && !stereo2) {
@@ -233,7 +233,7 @@ fusion_match_t searchFusionMatch(const Map &map, const Keyframe &kf, int slot, d
     const CameraIntrinsics &cam = map.camera;
     fusion_match_t match;
     match.landmarkId = resolveLandmarkId(map, slot);
-    if (match.landmarkId < 0) return match;
+    if (match.landmarkId < 0) [[unlikely]] return match;
     const Landmark &lm = map.landmarks.at(match.landmarkId);
     if (lm.observations.count(kf.id) != 0) return match;
 
@@ -242,8 +242,8 @@ fusion_match_t searchFusionMatch(const Map &map, const Keyframe &kf, int slot, d
     if (!project(pointCamera, cam, u, v)) return match;
     const Vec3 PO = lm.position - cameraCenter(kf.T_cw);
     const double dist = norm(PO);
-    if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) return match;
-    if (dot(PO, lm.normal) < 0.5 * dist) return match;
+    if (dist < 0.8 * lm.minDistance || dist > 1.2 * lm.maxDistance) [[unlikely]] return match;
+    if (dot(PO, lm.normal) < 0.5 * dist) [[unlikely]] return match;
 
     const int level = predictScaleLevel(lm, dist);
     const double radius = radiusFactor * map.scaleFactors[toIndex(level)];
@@ -286,7 +286,7 @@ Map createMap(const CameraIntrinsics &camera, const MapConfig &config) {
 int resolveLandmarkId(const Map &map, int landmarkId) {
     for (std::size_t guard = 0; landmarkId >= 0 && guard < map.landmarks.size(); ++guard) {
         const auto it = map.landmarks.find(landmarkId);
-        if (it == map.landmarks.end()) return kNone;
+        if (it == map.landmarks.end()) [[unlikely]] return kNone;
         if (!it->second.bad) return landmarkId;
         landmarkId = it->second.replacedBy;
     }
@@ -391,7 +391,7 @@ void setKeyframeBad(Map &map, int keyframeId) {
 
 void updateNormalAndDepth(Map &map, int landmarkId) {
     Landmark &lm = map.landmarks.at(landmarkId);
-    if (lm.bad || lm.observations.empty()) return;
+    if (lm.bad || lm.observations.empty()) [[unlikely]] return;
     if (lm.observations.count(lm.referenceKeyframeId) == 0)
         lm.referenceKeyframeId = lm.observations.begin()->first;
 
@@ -424,7 +424,7 @@ int predictScaleLevel(const Landmark &landmark, double distance) {
 std::vector<int> connectedKeyframes(const Map &map, int keyframeId) {
     std::vector<std::pair<int, int>> weighted;
     for (const auto &[otherId, w] : map.keyframes.at(keyframeId).covisibilityWeights) {
-        if (w <= 0 || map.keyframes.at(otherId).bad) continue;
+        if (w <= 0 || map.keyframes.at(otherId).bad) [[unlikely]] continue;
         weighted.emplace_back(w, otherId);
     }
     std::sort(weighted.begin(), weighted.end(), [](const auto &a, const auto &b) {
@@ -480,8 +480,8 @@ std::vector<int> featuresInArea(const Map &map, const Keyframe &keyframe, double
         for (int cx = minX; cx <= maxX; ++cx) {
             for (int idx : keyframe.grid[toIndex(cy * cfg.gridCols + cx)]) {
                 const Keypoint &kp = keypointOf(keyframe, idx);
-                if (minLevel > 0 && kp.octave < minLevel) continue;
-                if (maxLevel >= 0 && kp.octave > maxLevel) continue;
+                if (minLevel > 0 && kp.octave < minLevel) [[unlikely]] continue;
+                if (maxLevel >= 0 && kp.octave > maxLevel) [[unlikely]] continue;
                 if (std::abs(kp.u - u) < radius && std::abs(kp.v - v) < radius) indices.push_back(idx);
             }
         }

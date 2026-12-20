@@ -84,12 +84,13 @@ long long run(const std::string& path) {
     std::vector<cv::Point3d> map_points;
     orb_matches_t map_matches;
     size_t tracked = 0;
-    const slam::execution_context context(bench_mode); // parallel mode threads only the mapping step
+    const slam::execution_context context(bench_mode); // the 42-unknown solve stays on one thread in every mode
+    start_extractor_pool(sequence.gray[0]);
 
     auto start_time = get_current_time_fenced();
-    ::Frame previous{extractFeatures(sequence.gray[0], 1000), sequence.depth[0]};
+    ::Frame previous{extractFeatures(sequence.gray[0], bench_orb_params(1000)), sequence.depth[0]};
     for (size_t k = 1; k < frames; ++k) {
-        ::Frame current{extractFeatures(sequence.gray[k], 1000), sequence.depth[k]};
+        ::Frame current{extractFeatures(sequence.gray[k], bench_orb_params(1000)), sequence.depth[k]};
         const auto matches = match_frames(previous.features, current.features);
         // local map for refinement: the previous frame's matched points in world coordinates
         map_points.clear(), map_matches.clear();

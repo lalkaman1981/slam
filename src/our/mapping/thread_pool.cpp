@@ -16,7 +16,10 @@ join_threads::~join_threads() {
     }
 }
 
-thread_pool::thread_pool(std::size_t worker_count) : joiner_m(threads_m) {
+thread_pool::thread_pool(std::size_t worker_count) : thread_pool(worker_count, "map worker") {}
+
+thread_pool::thread_pool(std::size_t worker_count, const char *thread_name)
+    : thread_name_m(thread_name), joiner_m(threads_m) {
     try {
         threads_m.reserve(worker_count);
         for (std::size_t i = 0; i < worker_count; ++i) {
@@ -42,8 +45,10 @@ thread_pool::~thread_pool() {
 
 std::size_t thread_pool::worker_count() const noexcept { return threads_m.size(); }
 
+const char *thread_pool::thread_name() const noexcept { return thread_name_m; }
+
 void thread_pool::worker_thread() {
-    SLAM_THREAD_NAME("map worker");
+    SLAM_THREAD_NAME(thread_name_m);
     for (;;) {
         std::packaged_task<void()> task;
         {

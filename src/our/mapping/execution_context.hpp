@@ -45,6 +45,8 @@ class execution_context {
     explicit execution_context(ExecutionMode mode);
     // thread_count counts the calling thread, which also runs chunks; 1 means no pool.
     execution_context(ExecutionMode mode, std::size_t thread_count);
+    // Same, with the profiler name of the pool's workers (a string literal).
+    execution_context(ExecutionMode mode, std::size_t thread_count, const char *thread_name);
     execution_context(const execution_context &) = delete("the context owns the pool that parallel_for uses");
     execution_context &operator=(const execution_context &) = delete("the context owns the pool that parallel_for uses");
     execution_context(execution_context &&) = delete("the context owns the pool that parallel_for uses");
@@ -76,7 +78,7 @@ class execution_context {
 
 template <range_function Function>
 void execution_context::parallel_for(std::size_t count, std::size_t grain, Function function) const {
-    ZoneScopedN("map pool: parallel_for");
+    ZoneScopedN("pool: parallel_for");
     if (count == 0U) {
         return;
     }
@@ -92,7 +94,7 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
     Function *const work = &function;
     // Late helpers find no chunk left and never touch `work`, so it is unused after this call returns.
     auto run_chunks = [state, work, chunk, chunks, count]() {
-        ZoneScopedN("map pool: chunks");
+        ZoneScopedN("pool: chunks");
         for (;;) {
             const std::size_t k = state->next_chunk.value.fetch_add(1U);
             if (k >= chunks) {
@@ -118,12 +120,12 @@ void execution_context::parallel_for(std::size_t count, std::size_t grain, Funct
     }
     run_chunks();
     {
-        ZoneScopedN("map pool: wait for workers");  // caller idle = load imbalance
+        ZoneScopedN("pool: wait for workers");  // caller idle = load imbalance
         std::unique_lock<std::mutex> lock(state->finished_mutex);
         state->all_finished.wait(lock, [state, chunks]() { return state->finished_chunk.value.load() == chunks; });
     } // release finished_mutex
     for (const std::exception_ptr &error : state->errors) {
-        if (error) {
+        if (error) [[unlikely]] {
             std::rethrow_exception(error);
         }
     }

@@ -9,14 +9,19 @@ The setup has two parts.
 1. **C++ binaries.** Each operation has one source file, `bench/<operation>.cpp`. CMake builds it once per variant into `bench/compiled/`:
    - `<operation>_serial` runs our code in serial mode.
    - `<operation>_simd` runs our code in SIMD mode (mapping only).
-   - `<operation>_parallel` runs our code in parallel mode (mapping and pipeline).
+   - `<operation>_parallel` runs our code in parallel mode (features, mapping and pipeline).
    - `<operation>_opencv` runs the closest OpenCV counterpart.
 
-   A binary reads an input file and prepares the data. It then times one call between two `get_current_time_fenced()` calls and writes the result to `sink`. It prints the elapsed time in nanoseconds to stdout and nothing else. The parallel variant creates its `execution_context` (the thread pool, 8 threads by default) before the timer starts, because the SLAM pipeline also starts its threads once per run.
+   A binary reads an input file and prepares the data. It then times one call between two `get_current_time_fenced()` calls and writes the result to `sink`. It prints the elapsed time in nanoseconds to stdout and nothing else. The parallel variant starts its thread pools before the timer, because the SLAM pipeline also starts its threads once per run: the mapping `execution_context` (the hardware threads, at most 8) and person 1's extractor pool, started by one extraction on a 256 px crop of the first frame.
 
 2. **Python driver.** `bench/run_benchmarks.py` generates synthetic inputs and runs every binary several times. It stores the times in `bench/results/times.csv` and draws one chart per operation.
 
-The binaries and all of our code they measure are compiled with `-O2`. Persons 1 and 2 have serial implementations only, so their charts show our serial code against OpenCV. Person 3's mapping chart adds the SIMD and parallel modes. The pipeline chart adds a parallel line in which only the mapping step runs on several threads; extraction, matching and pose stay serial.
+The binaries and all of our code they measure are compiled with `-O2`. Person 2 has a serial implementation only, so the pose chart shows our serial code against OpenCV. Person 1's extractor also has a parallel version with NEON kernels (commit `966625c`):
+
+- the `serial` variants call it with `use_simd = false` and `threads = 1`, its scalar single-thread path, which is the code the December 12 serial lines measured;
+- the `parallel` variants call it with NEON and the features share of `split_pipeline_threads` (`src/our/pipeline_threads.hpp`), 6 of the 18 threads on the M5 Max.
+
+Person 3's mapping chart adds the SIMD and parallel modes. In the pipeline chart's parallel line, extraction runs on the extractor pool; matching and pose stay serial, and the 42-unknown pose-graph solve stays on one thread.
 
 ## The four charts
 
@@ -71,7 +76,11 @@ The previous parallel mode (commit `357dea3`, new threads on every call) took 1.
 
 The C++26 version of person 3's code was compared with `ab55100` on December 12, 2026, with 3 interleaved runs per mode. Its outputs on desk2 and on the synthetic sequence are byte-identical, and its mapping time is within 1% in every mode (desk2 with 8 threads: 2.73 s against 2.75 s). In the lab3 mapping chart, from 360 unknowns up, the geometric mean of the time ratio to `ab55100` is 0.99 (serial), 1.00 (SIMD) and 1.01 (parallel). Single points range from 6% faster to 6% slower. The tables and charts above were not rerun.
 
-Going from 4 to 8 threads saves little. The work that stays serial (map commits, culling, covisibility updates and the triangular substitutions) is the likely limit. Feature extraction (about 17.2 s) and tracking (about 4.9 s) are serial in every mode, so the whole desk2 run goes from about 27.2 s to 25.0 s.
+Going from 4 to 8 threads saves little. The work that stays serial (map commits, culling, covisibility updates and the triangular substitutions) is the likely limit. On December 3, feature extraction (about 17.2 s) and tracking (about 4.9 s) were serial in every mode, so the whole desk2 run went from about 27.2 s to 25.0 s.
+
+Since December 20, every parallel part has its own thread pool (extraction, relocalization, mapping), and loop detection also scores the covisible neighbours in parallel. At `-O2` the whole desk2 run takes 27.91 ± 0.20 s in `serial` and 5.43 ± 0.03 s in `parallel` (mean ± SD of 10 runs). `integration/README.md` has the new mapping table, the thread split and the profile.
+
+The features chart keeps the serial and OpenCV lines from December 12 and adds the parallel line from December 20. A rerun of `features_serial` at 500, 2000 and 3900 px on December 20 gave 57.7, 508 and 1668 ms, 6-13% below the December 12 values (61.8, 542 and 1907 ms). The code of that path did not change, so the difference is between the two sessions. In the same way, `pipeline_serial` at 3700 px took 5.99 s against 6.20 s in the CSV; `pipeline_parallel` took 0.68 s in the chart run and 0.67 s in the rerun.
 
 To repeat a measurement:
 
@@ -144,6 +153,7 @@ python3 run_benchmarks.py --runs 5
 - `--sizes` replaces the sizes of an operation, for example `--sizes features=500,1000 pipeline=500`.
 - `--seed` sets the random seed (default 42).
 - `--results` sets the output folder inside `bench/` (default `results`).
+- `--variants` runs only the named variants, for example `--variants parallel`. Rows of the other variants are kept from the existing `times.csv` in the results folder, so every line is drawn again in the same chart.
 
 The script prints the median time of every case and writes `results/times.csv` with the columns `operation, variant, size, run, time_ns`, plus the four charts.
 

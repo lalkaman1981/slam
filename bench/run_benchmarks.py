@@ -4,7 +4,9 @@ Each operation has one binary per variant: <op>_serial, <op>_simd and <op>_paral
 <op>_opencv runs the OpenCV counterpart (BENCHMARK.md lists how the methods differ).
 
 usage: python3 run_benchmarks.py [--operations features pose mapping pipeline] [--sizes features=500,1000 ...]
-                                 [--runs 5] [--seed 42] [--results results]
+                                 [--variants parallel] [--runs 5] [--seed 42] [--results results]
+--variants runs only the named variants and keeps every other row of <results>/times.csv, so a new
+line joins the existing charts.
 results: <results>/times.csv and <results>/{features,pose,mapping,pipeline}.png
 """
 import argparse
@@ -27,7 +29,7 @@ RESULTS = HERE / "results"  # changed with --results
 
 # operation -> variants, in legend order
 VARIANTS = {
-    "features": ["serial", "opencv"],
+    "features": ["serial", "opencv", "parallel"],
     "pose": ["serial", "opencv"],
     "mapping": ["serial", "opencv", "simd", "parallel"],
     "pipeline": ["serial", "opencv", "parallel"],
@@ -45,7 +47,7 @@ SIZES = {
 PIPELINE_FRAMES = 8
 
 PLOTS = {
-    "features": ("Serial vs OpenCV Feature Extraction and Matching Performance",
+    "features": ("Serial vs Parallel vs OpenCV Feature Extraction and Matching Performance",
                  "Side length in pixels (square image, 2 frames)", "Extraction + Matching Time (ms)"),
     "pose": ("Serial vs OpenCV Pose Estimation Performance",
              "Number of correspondences (3D-3D pairs and 3D-2D observations)", "Pose Estimation Time (ms)"),
@@ -252,6 +254,7 @@ def main():
     parser.add_argument("--runs", type=int, default=5, help="measured runs, one more warm-up run is not counted")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--results", default="results", help="output folder inside bench/, e.g. results/quick")
+    parser.add_argument("--variants", nargs="+", help="run only these variants, keep the other rows of times.csv")
     args = parser.parse_args()
 
     global RESULTS
@@ -259,14 +262,26 @@ def main():
     RESULTS.mkdir(parents=True, exist_ok=True)
     sizes = parse_sizes(args.sizes)
 
+    kept = []  # rows that this run does not replace
+    if args.variants:
+        with open(RESULTS / "times.csv", newline="") as file:
+            kept = [row for row in csv.DictReader(file)
+                    if row["operation"] not in args.operations or row["variant"] not in args.variants]
     medians = {}
+    for operation, variant, size in {(r["operation"], r["variant"], int(r["size"])) for r in kept}:
+        medians[operation, variant, size] = statistics.median(
+            int(r["time_ns"]) for r in kept
+            if (r["operation"], r["variant"], int(r["size"])) == (operation, variant, size))
     with open(RESULTS / "times.csv", "w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["operation", "variant", "size", "run", "time_ns"])
+        writer.writerows([r["operation"], r["variant"], r["size"], r["run"], r["time_ns"]] for r in kept)
         for operation in args.operations:
             for size in sizes[operation]:
                 path = make_input(operation, size, args.seed)
                 for variant in VARIANTS[operation]:
+                    if args.variants and variant not in args.variants:
+                        continue
                     run_once(operation, variant, path)  # warm-up
                     times = [run_once(operation, variant, path) for _ in range(args.runs)]
                     writer.writerows([operation, variant, size, i, t] for i, t in enumerate(times))
