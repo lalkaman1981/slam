@@ -1,12 +1,11 @@
 // Person 2, SIMD: RANSAC's per-hypothesis inlier count, from the old path to std::simd.
 // Run: bin/slam_bench_inliers [POSE_INPUT]
-//   POSE_INPUT: "fx fy cx cy", "N", N lines "ax ay az bx by bz" (bench/ pose input format; the rest is ignored).
+//   POSE_INPUT: pose_input.hpp format (bench/inputs/*.txt, record_pose_input.cpp); only the pairs are used.
 //   No file: 201 synthetic pairs (about one frame), 30% outliers.
 #include "best_of.hpp"
-#include "pose_estimation.hpp"
+#include "pose_input.hpp"
 
 #include <algorithm>
-#include <fstream>
 #include <random>
 #include <simd>
 
@@ -30,22 +29,6 @@ size_t count_auto(const PairsSoA& p, const cv::Affine3d& T, double thr) {
 	return c;
 }
 
-static std::vector<PointPair3D> readPairs(const char* path) {
-	std::ifstream file(path);
-	double fx, fy, cx, cy;
-	size_t n;
-	std::vector<PointPair3D> pairs;
-	if (!(file >> fx >> fy >> cx >> cy >> n)) return pairs;
-	for (size_t i = 0; i < n; ++i) {
-		PointPair3D p{};
-		file >> p.a.x >> p.a.y >> p.a.z >> p.b.x >> p.b.y >> p.b.z;
-		p.idxA = p.idxB = i;
-		pairs.push_back(p);
-	}
-	if (!file) pairs.clear();
-	return pairs;
-}
-
 // b = T a + 5 mm noise for inliers, a random point for outliers
 static std::vector<PointPair3D> syntheticPairs(const cv::Affine3d& T, size_t n, double outlierRatio) {
 	std::mt19937 rng(7);
@@ -63,7 +46,7 @@ static std::vector<PointPair3D> syntheticPairs(const cv::Affine3d& T, size_t n, 
 
 int main(int argc, char** argv) {
 	const cv::Affine3d T_true = expSE3(cv::Vec6d(0.05, -0.02, 0.03, 0.02, -0.04, 0.01));
-	const auto pairs = argc > 1 ? readPairs(argv[1]) : syntheticPairs(T_true, 201, 0.3);
+	const auto pairs = argc > 1 ? readPoseInput(argv[1]).pairs : syntheticPairs(T_true, 201, 0.3);
 	if (pairs.empty()) { std::printf("cannot read pairs from %s\n", argv[1]); return 1; }
 	const auto ransac = estimatePoseRansac(pairs);  // a realistic hypothesis: RANSAC's own answer
 	const cv::Affine3d T = ransac ? ransac->T_ba : T_true;

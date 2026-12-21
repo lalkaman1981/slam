@@ -119,6 +119,13 @@ endif ()
 add_executable(slam_bench_inliers bench/inliers_simd.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
 target_link_libraries(slam_bench_inliers PRIVATE opencv_core opencv_imgproc Threads::Threads)
 target_include_directories(slam_bench_inliers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
+add_executable(slam_bench_pose_system bench/pose_system_simd.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
+target_link_libraries(slam_bench_pose_system PRIVATE opencv_core opencv_imgproc Threads::Threads)
+target_include_directories(slam_bench_pose_system PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
+#! Records one real frame pair as bench input: pairs + observations (bench/pose_input.hpp format)
+add_executable(slam_record_pose_input bench/record_pose_input.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
+target_link_libraries(slam_record_pose_input PRIVATE opencv_core opencv_imgproc opencv_imgcodecs Threads::Threads)
+target_include_directories(slam_record_pose_input PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
 
 
 #! Add external packages
@@ -144,10 +151,12 @@ INSTALL(PROGRAMS
 		$<TARGET_FILE:${PROJECT_NAME}> # ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}
 		$<TARGET_FILE:bench_matrix_backends>
 		$<TARGET_FILE:slam_bench_inliers>
+		$<TARGET_FILE:slam_bench_pose_system>
+		$<TARGET_FILE:slam_record_pose_input>
 		DESTINATION bin)
 
 # Define ALL_TARGETS variable to use in PVS and Sanitizers
-set(ALL_TARGETS ${PROJECT_NAME} slam_pose_estimation_tests slam_bench_inliers)
+set(ALL_TARGETS ${PROJECT_NAME} slam_pose_estimation_tests slam_bench_inliers slam_bench_pose_system slam_record_pose_input)
 
 # Include CMake setup
 include(cmake/main-config.cmake)
