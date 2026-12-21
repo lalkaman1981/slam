@@ -139,10 +139,6 @@ find_package(OpenCV REQUIRED)
 target_include_directories(${PROJECT_NAME} PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(${PROJECT_NAME} ${OpenCV_LIBS})
 
-# Linear algebra for geometry and optimization
-find_package(Eigen3 REQUIRED NO_MODULE)
-target_link_libraries(${PROJECT_NAME} Eigen3::Eigen)
-
 ##########################################################
 # Fixed CMakeLists.txt part
 ##########################################################
