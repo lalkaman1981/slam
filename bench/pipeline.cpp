@@ -99,7 +99,7 @@ long long run(const std::string& path) {
             map_matches[pair.idxB] = map_points.size();
             map_points.push_back(T_wc * pair.a);
         }
-        const auto track = trackFrame(current, previous, T_cw[k - 1], matches, map_points, map_matches, K);
+        const auto track = trackFrame(current, previous, T_cw[k - 1], matches, map_points, map_matches, K, bench_mode);
         T_cw[k] = track.status == TrackingStatus::OK ? track.T_cw : T_cw[k - 1];
         tracked += track.status == TrackingStatus::OK;
         previous = std::move(current);

@@ -335,8 +335,9 @@ static int requiredIterations(size_t numInliers, size_t numPairs, double confide
 	return static_cast<int>(std::ceil(std::log(1.0 - confidence) / std::log(1.0 - w3)));
 }
 
-// sample -> degenerate? -> Horn -> errors -> mask -> keep best -> refit on its inliers
+// sample -> degenerate? -> Horn -> inlier count -> keep best -> its mask -> refit on its inliers
 std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pairs,
+	slam::ExecutionMode mode,
 	double threshold,
 	int maxIterations,
 	double confidence,
@@ -344,6 +345,8 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 	ZoneScopedN("estimatePoseRansac");
 	if (pairs.size() < 3) return std::nullopt;
 
+	const PairsSoA soa = toSoA(pairs);
+	const auto count = mode == slam::ExecutionMode::Serial ? countInliersScalar : countInliersSimd;
 	std::optional<RansacResult> best;
 	int limit = maxIterations;
 	for (int it = 0; it < limit; ++it) {
@@ -353,13 +356,14 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 		const auto T = estimateRigidTransform(sample);
 		if (!T) continue;
 
-		InlierMask mask = selectInliers(computeAlignmentErrors(pairs, *T), threshold);
-		const size_t n = countInliers(mask);
+		const size_t n = count(soa, *T, threshold);
 		if (best && n <= best->numInliers) continue;
-		best = RansacResult{*T, std::move(mask), n};
+		best = RansacResult{*T, {}, n};
 		limit = std::min(maxIterations, requiredIterations(n, pairs.size(), confidence));
 	}
 	if (!best || best->numInliers < MIN_INLIERS) return std::nullopt;
+	best->inliers = selectInliers(computeAlignmentErrors(pairs, best->T_ba), threshold);  // mask only for the winner
+	best->numInliers = countInliers(best->inliers);
 
 	std::vector<PointPair3D> inliers;
 	for (size_t i = 0; i < pairs.size(); ++i)
@@ -605,11 +609,6 @@ std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6
 	return x;
 }
 
-static PoseSystem systemAt(std::span<const MapObservation> observations, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
-	return accumulatePoseSystem(computeReprojectionResiduals(observations, T_cw, K),
-	                            computePoseJacobians(observations, T_cw, K), observations);
-}
-
 // rms = sqrt(mean |r|^2) over valid r;  inliers: sqrt(info) |r| <= HUBER_DELTA
 static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> observations,
 	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
@@ -626,12 +625,14 @@ static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> o
 	return {valid ? std::sqrt(sum / valid) : 0.0, inliers};
 }
 
-// repeat: residuals, jacobians, H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
+// repeat: H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
 std::optional<RefineResult> refinePose(std::span<const MapObservation> observations,
-	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, int maxIterations) {
+	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, slam::ExecutionMode mode, int maxIterations) {
 	ZoneScopedN("refinePose");
 	cv::Affine3d T = initialT_cw;
-	PoseSystem system = systemAt(observations, T, K);
+	const ObservationsSoA soa = toSoA(observations);
+	const auto systemAt = mode == slam::ExecutionMode::Serial ? accumulatePoseSystemScalar : accumulatePoseSystemSimd;
+	PoseSystem system = systemAt(soa, T, K);
 	if (system.numValid < 3) return std::nullopt;  // 6 dof need at least 3 points
 
 	double lambda = 1e-4;
@@ -643,7 +644,7 @@ std::optional<RefineResult> refinePose(std::span<const MapObservation> observati
 			continue;
 		}
 		const cv::Affine3d candidate = composePose(expSE3(*delta), T);
-		const PoseSystem next = systemAt(observations, candidate, K);
+		const PoseSystem next = systemAt(soa, candidate, K);
 		if (next.numValid == system.numValid && next.cost < system.cost) {  // losing points must not count as lower cost
 			T = candidate;
 			system = next;
@@ -672,14 +673,14 @@ static orb_matches_t inlierMatches(std::span<const PointPair3D> pairs, const Inl
 // RANSAC T_cr -> T_cw = T_cr T_rw -> refinePose on map observations -> OK / LOST
 TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Affine3d& referenceT_rw,
 	const orb_matches_t& matches, std::span<const cv::Point3d> mapPoints,
-	const orb_matches_t& mapMatches, const cv::Matx33d& K) {
+	const orb_matches_t& mapMatches, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("trackFrame");
 	const auto pairs = build3DCorrespondences(reference, frame, matches, K);
-	const auto ransac = estimatePoseRansac(pairs);
+	const auto ransac = estimatePoseRansac(pairs, mode);
 	if (!ransac) return {};
 
 	TrackResult result{TrackingStatus::OK, composePose(ransac->T_ba, referenceT_rw), inlierMatches(pairs, ransac->inliers)};
-	const auto refined = refinePose(buildMapObservations(frame, mapPoints, mapMatches), result.T_cw, K);
+	const auto refined = refinePose(buildMapObservations(frame, mapPoints, mapMatches), result.T_cw, K, mode);
 	if (refined && refined->numInliers >= MIN_INLIERS)  // otherwise the RANSAC pose stands: map matches may be bad
 		result.T_cw = refined->T_cw;
 	return result;
@@ -687,20 +688,20 @@ TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Aff
 
 // T_ba = candidate -> current, nullopt if rejected
 std::optional<RansacResult> verifyLoopGeometry(const Frame& current, const Frame& candidate,
-	const orb_matches_t& matches, const cv::Matx33d& K) {
+	const orb_matches_t& matches, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("verifyLoopGeometry");
-	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K));
+	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K), mode);
 }
 
 // Candidate with the most verified inliers: T_cw = T_ck T_kw; LOST if none passes
 TrackResult relocalizeFrame(const Frame& frame,
-	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K) {
+	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("relocalizeFrame");
 	TrackResult best;
 	size_t bestInliers = 0;
 	for (const auto& c : candidates) {
 		const auto pairs = build3DCorrespondences(c.keyframe, frame, c.matches, K);
-		const auto ransac = estimatePoseRansac(pairs);
+		const auto ransac = estimatePoseRansac(pairs, mode);
 		if (!ransac || ransac->numInliers <= bestInliers) continue;
 		bestInliers = ransac->numInliers;
 		best = {TrackingStatus::OK, composePose(ransac->T_ba, c.T_cw), inlierMatches(pairs, ransac->inliers)};

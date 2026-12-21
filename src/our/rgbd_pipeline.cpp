@@ -114,7 +114,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
     }
     const auto K = toCameraMatrix(map_.camera);
     const auto observations = ::buildMapObservations(frame, points, matches);
-    const auto refined = ::refinePose(observations, toTrackingPose(initialPose), K);
+    const auto refined = ::refinePose(observations, toTrackingPose(initialPose), K, config_.mode);
     if (refined && refined->numInliers >= MIN_INLIERS) tracking.T_cw = toMappingPose(refined->T_cw);
 
     // Only geometrically verified map matches may become persistent observations.
@@ -166,7 +166,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
             const auto matches = ::match_frames(previous_->features, frame.features);
             result.matches = matches.size();
             pose = ::trackFrame(frame, *previous_, toTrackingPose(recordedPose(previousRecord_)), matches, {},
-                                {}, toCameraMatrix(map_.camera));
+                                {}, toCameraMatrix(map_.camera), config_.mode);
             for (const auto &[ref, current] : pose.inlierMatches) {
                 if (ref < previousLandmarks_.size()) seedIds.at(current) = previousLandmarks_[ref];
             }
@@ -197,7 +197,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
                 const auto matches = ::match_frames(cached.features, frame.features);
                 const RelocalizationCandidate candidate{cached, toTrackingPose(map_.keyframes.at(id).T_cw),
                                                         matches};
-                const auto recovered = ::relocalizeFrame(frame, {&candidate, 1}, toCameraMatrix(map_.camera));
+                const auto recovered = ::relocalizeFrame(frame, {&candidate, 1}, toCameraMatrix(map_.camera), config_.mode);
                 if (recovered.status != TrackingStatus::OK ||
                     recovered.inlierMatches.size() <= pose.inlierMatches.size())
                     continue;

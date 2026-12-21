@@ -232,6 +232,21 @@ int main() {
 	checkSmall(relocalized.status == TrackingStatus::OK ? std::max(0.0, distance(relocalized.T_cw, T_cw_true) - 0.01) : 1.0, "relocalizeFrame pose", 0);
 	checkSmall(relocalizeFrame(current, {}, K).status == TrackingStatus::LOST ? 0 : 1, "no candidates -> LOST", 0);
 
+	// Serial and SerialSimd: same RANSAC result, same refined pose within 1e-9, same tracking result
+	{
+		using enum slam::ExecutionMode;
+		const auto serial = estimatePoseRansac(pairs, Serial), simd = estimatePoseRansac(pairs, SerialSimd);
+		checkSmall(serial && simd && serial->inliers == simd->inliers && serial->numInliers == simd->numInliers
+		           ? distance(serial->T_ba, simd->T_ba) : 1.0, "RANSAC Serial = SerialSimd", 0);
+		checkSmall(serial && serial->numInliers == size_t(std::ranges::count(serial->inliers, 1)) ? 0 : 1, "RANSAC count = mask", 0);
+		const auto r0 = refinePose(observations, start, K, Serial), r1 = refinePose(observations, start, K, SerialSimd);
+		checkSmall(r0 && r1 ? cv::norm(logSE3(composePose(inversePose(r0->T_cw), r1->T_cw))) : 1.0, "refinePose Serial = SerialSimd", 0);
+		const TrackResult t0 = trackFrame(current, reference, T_rw, trackMatches, mapPointsW, frameToMap, K, Serial);
+		const TrackResult t1 = trackFrame(current, reference, T_rw, trackMatches, mapPointsW, frameToMap, K, SerialSimd);
+		checkSmall(t0.status == t1.status && t0.inlierMatches == t1.inlierMatches ? distance(t0.T_cw, t1.T_cw) : 1.0,
+		           "trackFrame Serial = SerialSimd", 0);
+	}
+
 	std::printf("%d failures\n", failures);
 	return failures != 0;
 }

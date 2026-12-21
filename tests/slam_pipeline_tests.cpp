@@ -348,11 +348,15 @@ int main() {
         const auto serial = testPipeline(sequence, slam::ExecutionMode::Serial, 0);
         const auto simd = testPipeline(sequence, slam::ExecutionMode::SerialSimd, 0);
         check(slam::norm(serial.t - simd.t) < 1e-5, "SIMD changed the recovered trajectory");
-        // Parallel mapping gives the serial pose bit for bit, for any thread count.
-        for (const std::size_t threads : {1U, 2U, 3U, 8U}) {
+        // Parallel tracks with SIMD kernels: serial pose within 1e-9, and bit for bit the same for any thread count.
+        const auto oneThread = testPipeline(sequence, slam::ExecutionMode::Parallel, 1);
+        for (std::size_t i = 0; i < serial.R.data.size(); ++i)
+            check(std::abs(oneThread.R.data[i] - serial.R.data[i]) < 1e-9, "parallel mode changed the recovered rotation");
+        check(slam::norm(serial.t - oneThread.t) < 1e-9, "parallel mode changed the recovered trajectory");
+        for (const std::size_t threads : {2U, 3U, 8U}) {
             const auto parallel = testPipeline(sequence, slam::ExecutionMode::Parallel, threads);
-            check(parallel.R.data == serial.R.data && parallel.t.data == serial.t.data,
-                  "parallel mode changed the recovered trajectory");
+            check(parallel.R.data == oneThread.R.data && parallel.t.data == oneThread.t.data,
+                  "the thread count changed the recovered trajectory");
         }
         testLoopCandidateConsistency(sequence);
         testLoopCorrection(sequence);

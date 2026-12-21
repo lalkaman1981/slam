@@ -29,8 +29,8 @@ long long run(const std::string& path) {
     sink = sink + cv::countNonZero(inliers) + micro(tvec.at<double>(0));
 #else
     auto start_time = get_current_time_fenced();
-    const auto ransac = estimatePoseRansac(input.pairs);
-    const auto refined = refinePose(input.observations, ransac ? ransac->T_ba : cv::Affine3d::Identity(), input.K);
+    const auto ransac = estimatePoseRansac(input.pairs, bench_mode);
+    const auto refined = refinePose(input.observations, ransac ? ransac->T_ba : cv::Affine3d::Identity(), input.K, bench_mode);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 
