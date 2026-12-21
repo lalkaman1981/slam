@@ -105,6 +105,17 @@ target_link_libraries(slam_pose_estimation_tests PRIVATE opencv_core opencv_imgp
 target_include_directories(slam_pose_estimation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
 add_test(NAME pose_estimation_tests COMMAND slam_pose_estimation_tests)
 
+#! Matrix backend microbenchmark (learning/MATRIX_BACKENDS.md). Eigen is benchmark only: never in SLAM targets.
+option(SLAM_BENCH_EIGEN "Add the Eigen backend to bench_matrix_backends (benchmark only)" OFF)
+add_executable(bench_matrix_backends bench/matrix_backends/main.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
+target_link_libraries(bench_matrix_backends PRIVATE opencv_core opencv_imgproc opencv_imgcodecs Threads::Threads)
+target_include_directories(bench_matrix_backends PRIVATE src/our src/our/mapping)
+if (SLAM_BENCH_EIGEN)
+	find_package(Eigen3 REQUIRED NO_MODULE)
+	target_link_libraries(bench_matrix_backends PRIVATE Eigen3::Eigen)
+	target_compile_definitions(bench_matrix_backends PRIVATE SLAM_BENCH_EIGEN)
+endif ()
+
 
 #! Add external packages
 # options_parser requires boost::program_options library
@@ -127,6 +138,7 @@ target_link_libraries(${PROJECT_NAME} Eigen3::Eigen)
 
 INSTALL(PROGRAMS
 		$<TARGET_FILE:${PROJECT_NAME}> # ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}
+		$<TARGET_FILE:bench_matrix_backends>
 		DESTINATION bin)
 
 # Define ALL_TARGETS variable to use in PVS and Sanitizers
