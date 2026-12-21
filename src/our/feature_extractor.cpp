@@ -1,4 +1,4 @@
-#include "feature_extractor.hpp"
+#include "feature_extractor_internal.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -361,7 +361,7 @@ std::vector<ORB_Descriptor> extractFeaturesReference(const cv::Mat& gray, const 
 
 namespace {
 
-// One extractor (and thread pool) per (simd, threads) pair, created on first use.
+// One extractor (and its slam::execution_context pool) per (simd, threads) pair, created on first use.
 struct SharedExtractor {
     explicit SharedExtractor(pe::ExtractOptions o) : extractor(o) {}
     std::mutex mutex;  // ParallelExtractor runs one frame at a time

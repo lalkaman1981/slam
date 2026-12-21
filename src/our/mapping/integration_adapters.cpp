@@ -67,31 +67,8 @@ Frame toMappingFrame(const ::Frame &frame, int id, double timestamp, const Camer
     return result;
 }
 
-Pose toMappingPose(const cv::Affine3d &pose) {
-    const cv::Matx33d rotation = pose.rotation();
-    const cv::Vec3d translation = pose.translation();
-    Pose result;
-    for (int row = 0; row < 3; ++row) {
-        result.t[static_cast<std::size_t>(row)] = translation[row];
-        for (int col = 0; col < 3; ++col)
-            result.R(static_cast<std::size_t>(row), static_cast<std::size_t>(col)) = rotation(row, col);
-    }
-    return result;
-}
-
-cv::Affine3d toTrackingPose(const Pose &pose) {
-    cv::Matx33d rotation;
-    cv::Vec3d translation;
-    for (int row = 0; row < 3; ++row) {
-        translation[row] = pose.t[static_cast<std::size_t>(row)];
-        for (int col = 0; col < 3; ++col)
-            rotation(row, col) = pose.R(static_cast<std::size_t>(row), static_cast<std::size_t>(col));
-    }
-    return {rotation, translation};
-}
-
-cv::Matx33d toCameraMatrix(const CameraIntrinsics &camera) {
-    return {camera.fx, 0.0, camera.cx, 0.0, camera.fy, camera.cy, 0.0, 0.0, 1.0};
+Mat3 toCameraMatrix(const CameraIntrinsics &camera) {
+    return Mat3{{camera.fx, 0.0, camera.cx, 0.0, camera.fy, camera.cy, 0.0, 0.0, 1.0}};
 }
 
 } // namespace slam

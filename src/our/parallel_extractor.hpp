@@ -1,5 +1,5 @@
 #pragma once
-// ORB feature extraction with optional SIMD (ARM NEON) kernels and a thread pool.
+// ORB feature extraction with optional SIMD (ARM NEON) kernels and a slam::execution_context thread pool.
 // The output is bit-identical for every combination of the two options.
 #include <memory>
 #include <vector>
@@ -7,9 +7,11 @@
 
 #include "feature_extractor.hpp"
 
-namespace pe {
+namespace slam {
+class execution_context;
+}
 
-class ThreadPool;
+namespace pe {
 
 struct ExtractOptions {
     bool simd = false;       // use NEON kernels (falls back to scalar if not compiled in)
@@ -39,7 +41,7 @@ public:
 
 private:
     ExtractOptions options_;
-    std::unique_ptr<ThreadPool> pool_;
+    std::unique_ptr<slam::execution_context> pool_;
 };
 
 }  // namespace pe

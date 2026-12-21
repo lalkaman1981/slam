@@ -1,9 +1,8 @@
 # Integrated RGB-D SLAM
 
 The integration incorporates `origin/pose_estimation_base` at `ddd9bdd`, which already
-contains `origin/master` at `15659fe`. Every file from that remote tree is retained
-unchanged, including its root CMake project and placeholder `main.cpp`. Build the
-working pipeline using this separate CMake entry point.
+contains `origin/master` at `15659fe`. That tree's root CMake project and placeholder
+`main.cpp` are kept. Build the working pipeline using this separate CMake entry point.
 
 Person 3's original `headers/BA` implementation now lives in `src/our/mapping` with
 `.hpp` headers, the existing four-space source style and camelCase APIs consistent
@@ -13,11 +12,13 @@ adapted as `examples/mapping_sequence.cpp`.
 ## Build and test
 
 Requires CMake 3.25+, threads, OpenCV 4 with `core`, `imgproc`, `imgcodecs`, and a compiler with
-C++26 support for person 3's code (Apple clang 21 was used). Persons 1 and 2 are built as C++23;
-see [C++26 in person 3's code](#c26-in-person-3s-code).
-Boost is unnecessary for this executable. OpenCV supplies image operations and the
-upstream matrix containers; mapping uses its own Schur-complement bundle adjustment
-and Cholesky pose-graph solver. There is no Ceres/g2o/ready-made BA or graph optimizer.
+C++26 support; all three parts build with `-std=c++26`. Here C++26 means what Apple clang 21
+(`clang-2100.1.1.101`) and its libc++ 21 implement under that flag, which is part of the C++26
+draft; see [C++26 in person 3's code](#c26-in-person-3s-code) for what is missing.
+Boost is unnecessary for this executable. OpenCV supplies images and image operations. All
+three parts use one matrix type, `slam::Matrix` (`src/our/mapping/linalg.hpp`), and one
+thread pool, `slam::execution_context`. Mapping uses its own Schur-complement bundle
+adjustment and Cholesky pose-graph solver. There is no Ceres/g2o/ready-made BA or graph optimizer.
 
 From the repository root:
 
@@ -118,20 +119,26 @@ build/integration/slam_rgbd /tmp/slam-rgbd-fixture /tmp/slam-fixture-output \
   --fx 300 --fy 300 --cx 191.5 --cy 127.5
 ```
 
+## API
+
+The public headers of all three parts, with examples, are described in the
+[repository readme](../readme.md#api).
+
 ## Module boundaries and execution modes
 
-`RgbdPipeline` calls the unchanged upstream extractor, frame matcher, depth RANSAC,
+`RgbdPipeline` calls person 1's extractor and frame matcher and person 2's depth RANSAC,
 pose refinement and relocalization. It carries verified landmark associations forward,
 searches the local map by projection, geometrically filters observations, and invokes
 local mapping and loop closing. Keyframe images support relocalization; culled
 keyframes release their cached images.
 
-`integration_adapters` converts the existing types without imposing new shared types
-on teammates. Upstream features use pyramid-level integer coordinates, radian angles
-and four 64-bit descriptor words. Mapping stores original-image coordinates, degree
-angles, depth per feature and 32 descriptor bytes. Both use world-to-camera poses.
-Mapping's rotation-first twists are explicitly permuted to the upstream translation-first
-convention. Shared SE(3) operations delegate to person 2's code.
+Poses and vectors are `slam::Pose` and `slam::Matrix` in all three parts, world-to-camera.
+`integration_adapters` converts only the feature format. Person 1's features use pyramid-level
+integer coordinates, radian angles and four 64-bit descriptor words. Mapping stores
+original-image coordinates, degree angles, depth per feature and 32 descriptor bytes.
+`composePose`, `inversePose`, `expSE3` and `logSE3` have one implementation, in person 2's
+`pose_estimation.cpp`. Person 2's twist is (rho, phi), translation first; mapping's
+`slam::expSE3`/`slam::logSE3` take (omega, upsilon) and swap the halves in `se3.cpp`.
 
 Loop matching/scoring reuse person 1; loop hypotheses call person 2's RANSAC on
 existing map points expressed in the candidate/current cameras. Person 3 then performs
@@ -140,16 +147,19 @@ steps support triangulated landmarks without stored sensor-depth samples.
 
 The CLI's `--mode` selects how the whole pipeline runs:
 
-| Mode | Extraction (person 1) | Relocalization | Mapping (person 3) |
-| --- | --- | --- | --- |
-| `serial` | scalar, one thread | one thread | scalar, one thread |
-| `serial_simd` | NEON, one thread | one thread | two-lane FP64 SIMD, one thread |
-| `parallel` | NEON, extractor pool | relocalization pool | mapping pool |
+| Mode | Extraction (person 1) | Tracking (person 2) | Relocalization | Mapping (person 3) |
+| --- | --- | --- | --- | --- |
+| `serial` | scalar, one thread | scalar | one thread | scalar, one thread |
+| `serial_simd` | NEON, one thread | `std::simd` kernels | one thread | two-lane FP64 SIMD, one thread |
+| `parallel` | NEON, extractor pool | `std::simd` kernels | relocalization pool | mapping pool |
 
-Tracking (person 2) runs on the main thread in every mode. The stages of a frame do not
-overlap, and the main thread computes its share of each parallel loop. With Tracy the
-pools name their threads `extract worker`, `track worker` and `map worker`. OpenCV keeps its
-own Grand Central Dispatch threads for resizing and filtering.
+Tracking runs on the main thread in every mode. Its `std::simd` kernels (RANSAC inlier count,
+pose system of `refinePose`) use `<simd>` where the standard library has it (GCC 16); with
+Apple clang 21 `src/our/simd_compat.hpp` supplies the same operations with two FP64 lanes.
+The stages of a frame do not overlap, and the main thread computes its share of each parallel
+loop. The three pools are `slam::execution_context` objects; with Tracy they name their
+threads `extract worker`, `track worker` and `map worker`. OpenCV keeps its own Grand Central
+Dispatch threads for resizing and filtering.
 
 The table below lists what person 3's mapping modes do.
 
@@ -183,9 +193,11 @@ writes only its own outputs, every sum is formed in the same order as in serial 
 map changes (new landmarks, fusion, observations) are applied in serial order after a
 parallel search. Small jobs, such as the 42-unknown pose graph in the benchmarks, run as
 one chunk on the calling thread. The tests compare parallel results with `==` for 1, 2, 3
-and 8 threads, and `cmp` finds `trajectory.txt`, `keyframe_trajectory.txt` and `map.ply`
-identical to serial on desk2 and on the synthetic sequence. `serial_simd` changes the
-order of some sums, so its results agree with serial to about 1e-11.
+and 8 threads. On the synthetic sequence `cmp` finds `trajectory.txt`,
+`keyframe_trajectory.txt` and `map.ply` identical to serial. On desk2 `map.ply` is identical;
+the trajectories differ by up to 1e-7 m, because tracking uses its `std::simd` kernels in
+`parallel` as in `serial_simd`. `serial_simd` changes the order of some sums, so its mapping
+results agree with serial to about 1e-11.
 
 Mapping time measured on December 20, 2026 (Apple M5 Max, Apple clang 21, `-O2` with frame
 pointers, Tracy off). Each configuration ran 10 times in interleaved rounds with a new random
@@ -253,8 +265,9 @@ configuration, compiler and machine when comparing modes.
 
 ## C++26 in person 3's code
 
-`slam_mapping` and everything built on it compile as C++26 (`cxx_std_26`, `-std=c++26` on Apple
-clang 21). `slam_frontend` and person 2's test stay C++23, and teammates' files are unchanged.
+All targets compile with `-std=c++26` (`cxx_std_26`) on Apple clang 21.0.0 (`clang-2100.1.1.101`)
+with libc++ 21. C++26 in this README means the part of the C++26 draft that this compiler and
+library implement; the features they lack are listed at the end of this section.
 
 | Feature | Standard | Where | Purpose |
 | --- | --- | --- | --- |

@@ -1,14 +1,13 @@
 #pragma once
 
-#include "pose_estimation.hpp"
-#include "mapping/integration_adapters.hpp"
+// Public API of the whole system: persons 1, 2 and 3 behind one class; their steps stay in the .cpp files.
+
 #include "mapping/map_pipeline.hpp"
 #include "pipeline_threads.hpp"
 
 #include <cstddef>
-#include <map>
 #include <memory>
-#include <optional>
+#include <opencv2/core/mat.hpp>
 
 namespace slam {
 
@@ -50,27 +49,17 @@ struct PipelineResult {
 class RgbdPipeline {
   public:
     explicit RgbdPipeline(const PipelineConfig &config = {});
+    RgbdPipeline(RgbdPipeline &&) noexcept;
+    RgbdPipeline &operator=(RgbdPipeline &&) noexcept;
+    ~RgbdPipeline();
+
     PipelineResult process(const cv::Mat &image, const cv::Mat &depth, double timestamp);
-    const Map &map() const { return map_; }
-    const pipeline_threads_t &threads() const { return threads_; }
+    [[nodiscard]] const Map &map() const;
+    [[nodiscard]] const pipeline_threads_t &threads() const;
 
   private:
-    Pose recordedPose(size_t index) const;
-    TrackingResult associateMap(const ::Frame &frame, const Pose &initialPose,
-                                const std::vector<int> &seedIds, bool relocalized);
-
-    PipelineConfig config_;
-    pipeline_threads_t threads_;
-    std::unique_ptr<execution_context> context_;               // map pool; the pointer keeps the class movable
-    std::unique_ptr<execution_context> relocalizationContext_;
-    Map map_;
-    int nextFrameId_ = 0;
-    std::optional<double> lastTimestamp_;
-    std::optional<::Frame> previous_;
-    size_t previousRecord_ = 0;
-    std::vector<int> previousLandmarks_;
-    std::map<int, ::Frame> keyframeImages_;
-    bool wasLost_ = false;
+    struct State; // pools, map and the previous frame; defined in rgbd_pipeline.cpp
+    std::unique_ptr<State> state_;
 };
 
 } // namespace slam

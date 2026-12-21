@@ -2,6 +2,9 @@
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: http://www.viva64.com
 
 #include "map_pipeline.hpp"
+#include "bundle_adjustment.hpp"
+#include "loop_closing.hpp"
+#include "map.hpp"
 #include "profiling.hpp"
 
 #include <fstream>

@@ -13,7 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "bundle_adjustment.hpp"  // the synthetic tracker below uses these internal steps
+#include "map.hpp"
 #include "map_pipeline.hpp"
+#include "teammate_interfaces.hpp"
 
 namespace {
 

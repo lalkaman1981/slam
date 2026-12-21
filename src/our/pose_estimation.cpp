@@ -1,4 +1,4 @@
-#include "pose_estimation.hpp"
+#include "pose_estimation_internal.hpp"
 #include "profiling.hpp"
 
 #include <algorithm>
@@ -6,31 +6,30 @@
 #include <cmath>
 #include <limits>
 #include <span>
-#include <simd>  // C++26, experimental in GCC 16
+#include "simd_compat.hpp"  // std::simd (C++26, GCC 16) or its subset for Apple clang 21
 
 #define DEFAULT_SCALE_FACTOR 1.3
+
+using slam::Mat3;
+using slam::Mat6;
+using slam::Pose;
+using slam::Vec2;
+using slam::Vec3;
+using slam::Vec6;
 
 // ---------------------------------------------------------------- SE(3), shared with person 3
 
 // A(B(p)) = Ra (Rb p + tb) + ta
-cv::Affine3d composePose(const cv::Affine3d& A, const cv::Affine3d& B) {
+Pose composePose(const Pose& A, const Pose& B) {
 	ZoneScopedN("composePose");
-	const cv::Matx33d Ra = A.rotation();
-	return {Ra * B.rotation(), Ra * B.translation() + A.translation()};
+	return {A.R * B.R, A.R * B.t + A.t};
 }
 
 // q = R p + t  =>  p = R^T q - R^T t
-cv::Affine3d inversePose(const cv::Affine3d& T) {
+Pose inversePose(const Pose& T) {
 	ZoneScopedN("inversePose");
-	const cv::Matx33d Rt = T.rotation().t();
-	return {Rt, -(Rt * T.translation())};
-}
-
-// [phi]x v = phi x v
-static cv::Matx33d skew(const cv::Vec3d& phi) {
-	return {      0, -phi[2],  phi[1],
-	         phi[2],       0, -phi[0],
-	        -phi[1],  phi[0],       0};
+	const Mat3 Rt = T.R.transpose();
+	return {Rt, -(Rt * T.t)};
 }
 
 // Below this angle the formulas approach 0/0, so Taylor series are used instead.
@@ -47,30 +46,30 @@ static double cosCoefficient(double theta) {
 	return s * s / 2.0;
 }
 
-// R = I + a [phi]x + b [phi]x^2,  V = I + b [phi]x + c [phi]x^2,  t = V rho
-cv::Affine3d expSE3(const cv::Vec6d& xi) {
+// R = I + a [phi]x + b [phi]x^2,  V = I + b [phi]x + c [phi]x^2,  t = V rho;  [phi]x = slam::skew(phi)
+Pose expSE3(const Vec6& xi) {
 	ZoneScopedN("expSE3");
-	const cv::Vec3d rho(xi[0], xi[1], xi[2]);
-	const cv::Vec3d phi(xi[3], xi[4], xi[5]);
-	const double theta = cv::norm(phi);
+	const Vec3 rho = slam::makeVec3(xi[0], xi[1], xi[2]);
+	const Vec3 phi = slam::makeVec3(xi[3], xi[4], xi[5]);
+	const double theta = slam::norm(phi);
 
 	const double a = sinCoefficient(theta);
 	const double b = cosCoefficient(theta);
 	const double c = theta < SMALL_ANGLE ? 1.0 / 6.0 - theta * theta / 120.0
 	                                     : (1.0 - a) / (theta * theta);
 
-	const cv::Matx33d I = cv::Matx33d::eye();
-	const cv::Matx33d W = skew(phi);
-	const cv::Matx33d R = I + a * W + b * (W * W);
-	const cv::Matx33d V = I + b * W + c * (W * W);
+	const Mat3 I = Mat3::identity();
+	const Mat3 W = slam::skew(phi);
+	const Mat3 R = I + a * W + b * (W * W);
+	const Mat3 V = I + b * W + c * (W * W);
 	return {R, V * rho};
 }
 
 // phi = theta * axis,  theta = atan2(sin, cos)
-static cv::Vec3d logRotation(const cv::Matx33d& R) {
+static Vec3 logRotation(const Mat3& R) {
 	ZoneScopedN("logRotation");
-	const cv::Vec3d w(R(2,1) - R(1,2), R(0,2) - R(2,0), R(1,0) - R(0,1));  // 2 sin(theta) axis
-	const double sinTheta = cv::norm(w) / 2.0;
+	const Vec3 w = slam::makeVec3(R(2,1) - R(1,2), R(0,2) - R(2,0), R(1,0) - R(0,1));  // 2 sin(theta) axis
+	const double sinTheta = slam::norm(w) / 2.0;
 	const double cosTheta = (R(0,0) + R(1,1) + R(2,2) - 1.0) / 2.0;
 	const double theta = std::atan2(sinTheta, cosTheta);
 
@@ -78,29 +77,31 @@ static cv::Vec3d logRotation(const cv::Matx33d& R) {
 		return w * (0.5 / sinCoefficient(theta));
 
 	// Near pi w vanishes, so take the axis from (R + R^T)/2 - cos I = (1 - cos) axis axis^T.
-	const cv::Matx33d S = 0.5 * (R + R.t()) - cosTheta * cv::Matx33d::eye();
-	int k = 0;                              // the longest column is the most accurate
+	const Mat3 S = 0.5 * (R + R.transpose()) - cosTheta * Mat3::identity();
+	size_t k = 0;                           // the longest column is the most accurate
 	if (S(1,1) > S(k,k)) k = 1;
 	if (S(2,2) > S(k,k)) k = 2;
-	const cv::Vec3d axis = cv::normalize(cv::Vec3d(S(0,k), S(1,k), S(2,k)));
-	return axis * (axis.dot(w) < 0.0 ? -theta : theta);
+	const Vec3 column = slam::makeVec3(S(0,k), S(1,k), S(2,k));
+	const double length = slam::norm(column);
+	const Vec3 axis = column * (length != 0.0 ? 1.0 / length : 0.0);  // as cv::normalize
+	return axis * (slam::dot(axis, w) < 0.0 ? -theta : theta);
 }
 
 // rho = V^-1 t,  V^-1 = I - [phi]x / 2 + d [phi]x^2,  d = (1 - a / (2b)) / theta^2
-cv::Vec6d logSE3(const cv::Affine3d& T) {
+Vec6 logSE3(const Pose& T) {
 	ZoneScopedN("logSE3");
-	const cv::Vec3d phi = logRotation(T.rotation());
-	const double theta = cv::norm(phi);
+	const Vec3 phi = logRotation(T.R);
+	const double theta = slam::norm(phi);
 
 	const double a = sinCoefficient(theta);
 	const double b = cosCoefficient(theta);
 	const double d = theta < SMALL_ANGLE ? 1.0 / 12.0 + theta * theta / 720.0
 	                                     : (1.0 - a / (2.0 * b)) / (theta * theta);
 
-	const cv::Matx33d W = skew(phi);
-	const cv::Matx33d Vinv = cv::Matx33d::eye() - 0.5 * W + d * (W * W);
-	const cv::Vec3d rho = Vinv * T.translation();
-	return {rho[0], rho[1], rho[2], phi[0], phi[1], phi[2]};
+	const Mat3 W = slam::skew(phi);
+	const Mat3 Vinv = Mat3::identity() - 0.5 * W + d * (W * W);
+	const Vec3 rho = Vinv * T.t;
+	return Vec6{{rho[0], rho[1], rho[2], phi[0], phi[1], phi[2]}};
 }
 
 // ---------------------------------------------------------------- camera
@@ -118,36 +119,31 @@ std::optional<double> readValidDepth(const Frame& frame, const cv::Point& pixel)
 	return d;
 }
 
-cv::Point3d backProject(const cv::Point2d& pixel, double depth, const cv::Matx33d& K) {
+Vec3 backProject(const Vec2& pixel, double depth, const Mat3& K) {
 	const double cx = K(0, 2);
 	const double cy = K(1, 2);
 	const double fx = K(0, 0);
 	const double fy = K(1, 1);
 
-	return {(pixel.x - cx) / fx * depth, (pixel.y - cy) / fy * depth, depth};
+	return slam::makeVec3((pixel[0] - cx) / fx * depth, (pixel[1] - cy) / fy * depth, depth);
 }
 
-std::optional<cv::Point2d> project(const cv::Point3d& pointCamera, const cv::Matx33d& K) {
-	constexpr double kMinDepth = 1e-9;          
-	if (pointCamera.z <= kMinDepth)
+std::optional<Vec2> project(const Vec3& pointCamera, const Mat3& K) {
+	constexpr double kMinDepth = 1e-9;
+	if (pointCamera[2] <= kMinDepth)
 		return std::nullopt;
 
-	const double invZ = 1.0 / pointCamera.z;
-	const double u = K(0,0) * pointCamera.x * invZ + K(0,1) * pointCamera.y * invZ + K(0,2);
-	const double v = K(1,1) * pointCamera.y * invZ + K(1,2);
-	return cv::Point2d{u, v};
+	const double invZ = 1.0 / pointCamera[2];
+	const double u = K(0,0) * pointCamera[0] * invZ + K(0,1) * pointCamera[1] * invZ + K(0,2);
+	const double v = K(1,1) * pointCamera[1] * invZ + K(1,2);
+	return Vec2{{u, v}};
 }
 
 // out[i] = R points[i] + t
-std::vector<cv::Point3d> transformPoints(std::span<const cv::Point3d> points, const cv::Affine3d& pose) {
-	const cv::Matx33d R = pose.rotation();
-	const cv::Vec3d t = pose.translation();
-	std::vector<cv::Point3d> result;
+std::vector<Vec3> transformPoints(std::span<const Vec3> points, const Pose& pose) {
+	std::vector<Vec3> result;
 	result.reserve(points.size());
-	for (const auto& p : points) {
-		const cv::Vec3d q = R * cv::Vec3d(p) + t;
-		result.emplace_back(q[0], q[1], q[2]);
-	}
+	for (const auto& p : points) result.push_back(pose.R * p + pose.t);
 	return result;
 }
 
@@ -158,9 +154,13 @@ static cv::Point levelZeroPixel(const Candidate& c, double scale_factor=DEFAULT_
 	const auto [x, y] = scale_coords(c.coords, std::pow(scale_factor, c.level));
 	return {x, y};
 }
+static Vec2 toPixel(const cv::Point& p) {
+	return Vec2{{static_cast<double>(p.x), static_cast<double>(p.y)}};
+}
+
 // pair (i,j): level-0 pixel -> depth -> back-project, in both frames; sorted by idxA
 std::vector<PointPair3D> build3DCorrespondences(const Frame& a, const Frame& b,
-	const orb_matches_t& matches, const cv::Matx33d& K)
+	const orb_matches_t& matches, const Mat3& K)
 {
 	ZoneScopedN("build3DCorrespondences");
 	std::vector<PointPair3D> pairs;
@@ -171,17 +171,22 @@ std::vector<PointPair3D> build3DCorrespondences(const Frame& a, const Frame& b,
 		const auto za = readValidDepth(a, pa);
 		const auto zb = readValidDepth(b, pb);
 		if (!za || !zb) continue;
-		pairs.push_back({backProject(pa, *za, K), backProject(pb, *zb, K), i, j});
+		pairs.push_back({backProject(toPixel(pa), *za, K), backProject(toPixel(pb), *zb, K), i, j});
 	}
 	std::ranges::sort(pairs, {}, &PointPair3D::idxA);
 	return pairs;
 }
 
+// |v| written out as one expression, the form cv::norm(cv::Point3d) rounds with
+static double length(const Vec3& v) {
+	return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
 // any |pi - pj| < MIN_SAMPLE_SPACING or |(p1-p0) x (p2-p0)| / 2 < MIN_TRIANGLE_AREA
-static bool isDegenerateTriangle(const cv::Point3d& p0, const cv::Point3d& p1, const cv::Point3d& p2) {
-	const bool tooClose = cv::norm(p1 - p0) < MIN_SAMPLE_SPACING || cv::norm(p2 - p0) < MIN_SAMPLE_SPACING
-	                   || cv::norm(p2 - p1) < MIN_SAMPLE_SPACING;
-	return tooClose || cv::norm((p1 - p0).cross(p2 - p0)) / 2.0 < MIN_TRIANGLE_AREA;
+static bool isDegenerateTriangle(const Vec3& p0, const Vec3& p1, const Vec3& p2) {
+	const bool tooClose = length(p1 - p0) < MIN_SAMPLE_SPACING || length(p2 - p0) < MIN_SAMPLE_SPACING
+	                   || length(p2 - p1) < MIN_SAMPLE_SPACING;
+	return tooClose || length(slam::cross(p1 - p0, p2 - p0)) / 2.0 < MIN_TRIANGLE_AREA;
 }
 
 bool isDegenerateSample(std::span<const PointPair3D, 3> sample) {
@@ -189,42 +194,44 @@ bool isDegenerateSample(std::span<const PointPair3D, 3> sample) {
 	    || isDegenerateTriangle(sample[0].b, sample[1].b, sample[2].b);
 }
 
-// unit q = (w, x, y, z) -> R
-static cv::Matx33d quaternionToRotation(double w, double x, double y, double z) {
-	return {1 - 2 * (y * y + z * z),     2 * (x * y - w * z),     2 * (x * z + w * y),
-	            2 * (x * y + w * z), 1 - 2 * (x * x + z * z),     2 * (y * z - w * x),
-	            2 * (x * z - w * y),     2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+// unit q = (w, x, y, z) -> R; slam::quaternionToRotation normalises q first
+static Mat3 quaternionToRotation(double w, double x, double y, double z) {
+	return Mat3{{1 - 2 * (y * y + z * z),     2 * (x * y - w * z),     2 * (x * z + w * y),
+	                 2 * (x * y + w * z), 1 - 2 * (x * x + z * z),     2 * (y * z - w * x),
+	                 2 * (x * z - w * y),     2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}};
 }
 
 // Horn: N (4x4) from S = sum a' b'^T, q = eigenvector of the largest eigenvalue, t = cb - R ca
-std::optional<cv::Affine3d> estimateRigidTransform(std::span<const PointPair3D> pairs) {
+std::optional<Pose> estimateRigidTransform(std::span<const PointPair3D> pairs) {
 	ZoneScopedN("estimateRigidTransform");
 	if (pairs.size() < 3) return std::nullopt;
 
-	cv::Point3d ca, cb;
+	Vec3 ca{}, cb{};
 	for (const auto& p : pairs) { ca += p.a; cb += p.b; }
 	ca *= 1.0 / pairs.size();
 	cb *= 1.0 / pairs.size();
 
-	cv::Matx33d S = cv::Matx33d::zeros();
+	Mat3 S{};
 	for (const auto& p : pairs)
-		S += cv::Vec3d(p.a - ca) * cv::Vec3d(p.b - cb).t();
+		S += (p.a - ca) * (p.b - cb).transpose();
 
 	const double xx = S(0,0), xy = S(0,1), xz = S(0,2);
 	const double yx = S(1,0), yy = S(1,1), yz = S(1,2);
 	const double zx = S(2,0), zy = S(2,1), zz = S(2,2);
-	const cv::Matx44d N(xx + yy + zz, yz - zy,       zx - xz,       xy - yx,
-	              yz - zy,      xx - yy - zz,  xy + yx,       zx + xz,
-	              zx - xz,      xy + yx,      -xx + yy - zz,  yz + zy,
-	              xy - yx,      zx + xz,       yz + zy,      -xx - yy + zz);
+	const std::array<double, 16> n{xx + yy + zz, yz - zy,       zx - xz,       xy - yx,
+	                               yz - zy,      xx - yy - zz,  xy + yx,       zx + xz,
+	                               zx - xz,      xy + yx,      -xx + yy - zz,  yz + zy,
+	                               xy - yx,      zx + xz,       yz + zy,      -xx - yy + zz};
+	slam::DenseMatrix N(4, 4);
+	for (size_t i = 0; i < 16; ++i) N(i / 4, i % 4) = n[i];
 
-	cv::Matx41d lambda;
-	cv::Matx44d E;                                  // row i = eigenvector of lambda(i), descending
-	cv::eigen(N, lambda, E);
-	if (lambda(0) - lambda(1) <= 1e-10 * std::abs(lambda(0))) return std::nullopt;  // collinear: rotation about the line is free
-	const cv::Matx33d R = quaternionToRotation(E(0, 0), E(0, 1), E(0, 2), E(0, 3));
-	const cv::Vec3d t = cv::Vec3d(cb) - R * cv::Vec3d(ca);
-	return cv::Affine3d(R, t);
+	std::vector<double> lambda;                     // ascending
+	slam::DenseMatrix E;                            // column k = eigenvector of lambda[k]
+	slam::symmetricEigen(N, lambda, E);
+	if (lambda[3] - lambda[2] <= 1e-10 * std::abs(lambda[3])) return std::nullopt;  // collinear: rotation about the line is free
+	const Mat3 R = quaternionToRotation(E(0, 3), E(1, 3), E(2, 3), E(3, 3));
+	const Vec3 t = cb - R * ca;
+	return Pose{R, t};
 }
 
 // splitmix64: a well-mixed 64-bit hash of a counter
@@ -247,14 +254,12 @@ Sample sampleRansacHypothesis(uint64_t seed, int iteration, size_t numPairs) {
 }
 
 // errors[i] = |R a_i + t - b_i|
-std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, const cv::Affine3d& T_ba) {
+std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, const Pose& T_ba) {
 	ZoneScopedN("computeAlignmentErrors");
-	const cv::Matx33d R = T_ba.rotation();
-	const cv::Vec3d t = T_ba.translation();
 	std::vector<double> errors;
 	errors.reserve(pairs.size());
 	for (const auto& p : pairs)
-		errors.push_back(cv::norm(R * cv::Vec3d(p.a) + t - cv::Vec3d(p.b)));
+		errors.push_back(slam::norm(T_ba.R * p.a + T_ba.t - p.b));
 	return errors;
 }
 
@@ -269,31 +274,31 @@ InlierMask selectInliers(std::span<const double> errors, double threshold) {
 
 // ---------------------------------------------------------------- inlier count, scalar and std::simd
 
-namespace simd = std::simd;
+namespace simd = simd_api;
 using Vd = simd::vec<double>;  // native width: 2 (SSE2, our default flags), 4 (AVX2), 8 (AVX-512)
 constexpr size_t W = Vd::size();
 
 PairsSoA toSoA(std::span<const PointPair3D> pairs) {
 	PairsSoA soa;
 	for (const auto& p : pairs) {
-		soa.ax.push_back(p.a.x); soa.ay.push_back(p.a.y); soa.az.push_back(p.a.z);
-		soa.bx.push_back(p.b.x); soa.by.push_back(p.b.y); soa.bz.push_back(p.b.z);
+		soa.ax.push_back(p.a[0]); soa.ay.push_back(p.a[1]); soa.az.push_back(p.a[2]);
+		soa.bx.push_back(p.b[0]); soa.by.push_back(p.b[1]); soa.bz.push_back(p.b[2]);
 	}
 	return soa;
 }
 
 // |R a_i + t - b_i|^2, same operation order as one SIMD lane below, so both round alike
-static double squaredError(const PairsSoA& p, size_t i, const cv::Matx33d& R, const cv::Vec3d& t) {
+static double squaredError(const PairsSoA& p, size_t i, const Mat3& R, const Vec3& t) {
 	const double dx = R(0,0) * p.ax[i] + R(0,1) * p.ay[i] + R(0,2) * p.az[i] + t[0] - p.bx[i];
 	const double dy = R(1,0) * p.ax[i] + R(1,1) * p.ay[i] + R(1,2) * p.az[i] + t[1] - p.by[i];
 	const double dz = R(2,0) * p.ax[i] + R(2,1) * p.ay[i] + R(2,2) * p.az[i] + t[2] - p.bz[i];
 	return dx * dx + dy * dy + dz * dz;
 }
 
-size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+size_t countInliersScalar(const PairsSoA& pairs, const Pose& T_ba, double threshold) {
 	ZoneScopedN("countInliersScalar");
-	const cv::Matx33d R = T_ba.rotation();
-	const cv::Vec3d t = T_ba.translation();
+	const Mat3& R = T_ba.R;
+	const Vec3& t = T_ba.t;
 	const double t2 = threshold * threshold;
 	size_t c = 0;
 #pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
@@ -301,10 +306,10 @@ size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, doubl
 	return c;
 }
 
-size_t countInliersSimd(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+size_t countInliersSimd(const PairsSoA& pairs, const Pose& T_ba, double threshold) {
 	ZoneScopedN("countInliersSimd");
-	const cv::Matx33d R = T_ba.rotation();
-	const cv::Vec3d t = T_ba.translation();
+	const Mat3& R = T_ba.R;
+	const Vec3& t = T_ba.t;
 	const double t2 = threshold * threshold;
 	const std::span ax(pairs.ax), ay(pairs.ay), az(pairs.az), bx(pairs.bx), by(pairs.by), bz(pairs.bz);
 	Vd acc{};  // lane counters: one reduce at the end, not a popcount per vector (lesson 3, _acc)
@@ -380,7 +385,7 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 
 // (frame idx i -> map idx j): {mapPoints[j], coords * 1.3^level, 1.3^(-2 level)}; sorted by i
 std::vector<MapObservation> buildMapObservations(const Frame& frame,
-	std::span<const cv::Point3d> mapPoints, const orb_matches_t& mapMatches) {
+	std::span<const Vec3> mapPoints, const orb_matches_t& mapMatches) {
 	ZoneScopedN("buildMapObservations");
 	std::vector<std::pair<size_t, size_t>> matches(mapMatches.begin(), mapMatches.end());
 	std::ranges::sort(matches);  // unordered_map order is unspecified; fixed order keeps sums reproducible
@@ -390,53 +395,48 @@ std::vector<MapObservation> buildMapObservations(const Frame& frame,
 		if (i >= frame.features.size() || j >= mapPoints.size()) continue;
 		const Candidate& c = frame.features[i].candidate;
 		const double scale = std::pow(DEFAULT_SCALE_FACTOR, c.level);
-		const cv::Point2d pixel(c.coords.first * scale, c.coords.second * scale);  // unrounded, unlike the depth lookup
+		const Vec2 pixel{{c.coords.first * scale, c.coords.second * scale}};  // unrounded, unlike the depth lookup
 		observations.push_back({mapPoints[j], pixel, 1.0 / (scale * scale)});
 	}
 	return observations;
 }
 
 // pc = R P + t
-static cv::Vec3d toCamera(const cv::Point3d& pointWorld, const cv::Matx33d& R, const cv::Vec3d& t) {
-	return R * cv::Vec3d(pointWorld) + t;
+static Vec3 toCamera(const Vec3& pointWorld, const Mat3& R, const Vec3& t) {
+	return R * pointWorld + t;
 }
 
 // r_i = project(T_cw P_i) - uv_i; NaN if the point is behind the camera
-std::vector<cv::Point2d> computeReprojectionResiduals(std::span<const MapObservation> observations,
-	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+std::vector<Vec2> computeReprojectionResiduals(std::span<const MapObservation> observations,
+	const Pose& T_cw, const Mat3& K) {
 	ZoneScopedN("computeReprojectionResiduals");
 	constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-	const cv::Matx33d R = T_cw.rotation();
-	const cv::Vec3d t = T_cw.translation();
-	std::vector<cv::Point2d> residuals;
+	std::vector<Vec2> residuals;
 	residuals.reserve(observations.size());
 	for (const auto& o : observations) {
-		const cv::Vec3d pc = toCamera(o.pointWorld, R, t);
-		const auto uv = project({pc[0], pc[1], pc[2]}, K);
-		residuals.push_back(uv ? *uv - o.pixel : cv::Point2d(nan, nan));
+		const auto uv = project(toCamera(o.pointWorld, T_cw.R, T_cw.t), K);
+		residuals.push_back(uv ? *uv - o.pixel : Vec2{{nan, nan}});
 	}
 	return residuals;
 }
 
 // J_i = d project/d pc * [I | -[pc]x], pc = T_cw P_i
 std::vector<Jacobian26> computePoseJacobians(std::span<const MapObservation> observations,
-	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	const Pose& T_cw, const Mat3& K) {
 	ZoneScopedN("computePoseJacobians");
 	const double fx = K(0, 0), s = K(0, 1), fy = K(1, 1);
-	const cv::Matx33d R = T_cw.rotation();
-	const cv::Vec3d t = T_cw.translation();
 	std::vector<Jacobian26> jacobians;
 	jacobians.reserve(observations.size());
 	for (const auto& o : observations) {
-		const cv::Vec3d pc = toCamera(o.pointWorld, R, t);
+		const Vec3 pc = toCamera(o.pointWorld, T_cw.R, T_cw.t);
 		const double x = pc[0], y = pc[1], iz = 1.0 / pc[2];
-		const cv::Matx23d dpi(fx * iz, s * iz, -(fx * x + s * y) * iz * iz,
-		                      0,       fy * iz, -fy * y * iz * iz);
-		const cv::Matx33d minusSkew = -skew(pc);
-		cv::Matx<double, 3, 6> dpc;  // [I | -[pc]x]
-		for (int r = 0; r < 3; ++r) {
+		const slam::Matrix<2, 3> dpi{{fx * iz, s * iz, -(fx * x + s * y) * iz * iz,
+		                              0.0,     fy * iz, -fy * y * iz * iz}};
+		const Mat3 minusSkew = -slam::skew(pc);
+		slam::Matrix<3, 6> dpc{};  // [I | -[pc]x]
+		for (size_t r = 0; r < 3; ++r) {
 			dpc(r, r) = 1.0;
-			for (int c = 0; c < 3; ++c) dpc(r, 3 + c) = minusSkew(r, c);
+			for (size_t c = 0; c < 3; ++c) dpc(r, 3 + c) = minusSkew(r, c);
 		}
 		jacobians.push_back(dpi * dpc);
 	}
@@ -449,19 +449,19 @@ static double huberCost(double e) {
 }
 
 // H = sum w info J^T J, b = -sum w info J^T r; e = sqrt(info) |r|, w = min(1, HUBER_DELTA / e); skips NaN r
-PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
+PoseSystem accumulatePoseSystem(std::span<const Vec2> residuals,
 	std::span<const Jacobian26> jacobians, std::span<const MapObservation> observations) {
 	ZoneScopedN("accumulatePoseSystem");
-	PoseSystem system{cv::Matx66d::zeros(), cv::Vec6d::zeros()};
+	PoseSystem system{};
 	for (size_t i = 0; i < residuals.size(); ++i) {
-		const cv::Vec2d r(residuals[i].x, residuals[i].y);
+		const Vec2& r = residuals[i];
 		if (std::isnan(r[0])) continue;
 		const double info = observations[i].information;
-		const double e = std::sqrt(info) * cv::norm(r);
+		const double e = std::sqrt(info) * slam::norm(r);
 		const double wInfo = (e <= HUBER_DELTA ? 1.0 : HUBER_DELTA / e) * info;
 		const Jacobian26& J = jacobians[i];
-		system.H += wInfo * (J.t() * J);
-		system.b -= wInfo * (J.t() * r);
+		system.H += wInfo * (J.transpose() * J);
+		system.b -= wInfo * (J.transpose() * r);
 		system.cost += huberCost(e);
 		++system.numValid;
 	}
@@ -473,8 +473,8 @@ PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 ObservationsSoA toSoA(std::span<const MapObservation> observations) {
 	ObservationsSoA soa;
 	for (const auto& o : observations) {
-		soa.X.push_back(o.pointWorld.x); soa.Y.push_back(o.pointWorld.y); soa.Z.push_back(o.pointWorld.z);
-		soa.u.push_back(o.pixel.x); soa.v.push_back(o.pixel.y); soa.info.push_back(o.information);
+		soa.X.push_back(o.pointWorld[0]); soa.Y.push_back(o.pointWorld[1]); soa.Z.push_back(o.pointWorld[2]);
+		soa.u.push_back(o.pixel[0]); soa.v.push_back(o.pixel[1]); soa.info.push_back(o.information);
 	}
 	return soa;
 }
@@ -482,15 +482,15 @@ ObservationsSoA toSoA(std::span<const MapObservation> observations) {
 constexpr double MIN_PROJECT_DEPTH = 1e-9;  // project()'s limit: closer points have a NaN residual
 
 // H(r, c) = H(c, r) for c < r: the kernels sum only the upper triangle
-static void mirrorUpperTriangle(cv::Matx66d& H) {
-	for (int r = 1; r < 6; ++r)
-		for (int c = 0; c < r; ++c) H(r, c) = H(c, r);
+static void mirrorUpperTriangle(Mat6& H) {
+	for (size_t r = 1; r < 6; ++r)
+		for (size_t c = 0; c < r; ++c) H(r, c) = H(c, r);
 }
 
 // adds observations [begin, end) to s: J_u = (a0, a1, a2, a2 y - a1 z, a0 z - a2 x, a1 x - a0 y),
 // J_v = (0, c1, c2, c2 y - c1 z, -c2 x, c1 x): rows of d project/d pc * [I | -[pc]x]
-static void accumulateObservations(const ObservationsSoA& o, const cv::Matx33d& R, const cv::Vec3d& t,
-	const cv::Matx33d& K, size_t begin, size_t end, PoseSystem& s) {
+static void accumulateObservations(const ObservationsSoA& o, const Mat3& R, const Vec3& t,
+	const Mat3& K, size_t begin, size_t end, PoseSystem& s) {
 	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
 #pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
 	for (size_t i = begin; i < end; ++i) {
@@ -507,8 +507,8 @@ static void accumulateObservations(const ObservationsSoA& o, const cv::Matx33d& 
 		const double c1 = fy * iz, c2 = -fy * y * iz * iz;
 		const double Ju[6]{a0, a1, a2, a2 * y - a1 * z, a0 * z - a2 * x, a1 * x - a0 * y};
 		const double Jv[6]{0.0, c1, c2, c2 * y - c1 * z, -c2 * x, c1 * x};
-		for (int r = 0; r < 6; ++r) {
-			for (int c = r; c < 6; ++c) s.H(r, c) += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+		for (size_t r = 0; r < 6; ++r) {
+			for (size_t c = r; c < 6; ++c) s.H(r, c) += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
 			s.b[r] -= w * (Ju[r] * ru + Jv[r] * rv);
 		}
 		s.cost += huberCost(e);
@@ -516,10 +516,10 @@ static void accumulateObservations(const ObservationsSoA& o, const cv::Matx33d& 
 	}
 }
 
-PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const Pose& T_cw, const Mat3& K) {
 	ZoneScopedN("accumulatePoseSystemScalar");
-	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros()};
-	accumulateObservations(observations, T_cw.rotation(), T_cw.translation(), K, 0, observations.X.size(), s);
+	PoseSystem s{};
+	accumulateObservations(observations, T_cw.R, T_cw.t, K, 0, observations.X.size(), s);
 	mirrorUpperTriangle(s.H);
 	return s;
 }
@@ -530,10 +530,10 @@ static Vd sqrt(const Vd& x) {
 }
 
 // the same per-point formulas as accumulateObservations; lanes behind the camera get weight 0
-PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const Pose& T_cw, const Mat3& K) {
 	ZoneScopedN("accumulatePoseSystemSimd");
-	const cv::Matx33d R = T_cw.rotation();
-	const cv::Vec3d t = T_cw.translation();
+	const Mat3& R = T_cw.R;
+	const Vec3& t = T_cw.t;
 	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
 	const std::span X(o.X), Y(o.Y), Z(o.Z), U(o.u), V(o.v), I(o.info);
 	std::array<Vd, 21> h{};  // lane sums of H's upper triangle, row by row
@@ -567,9 +567,9 @@ PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const cv::Affine3d
 		cost += simd::select(front, huber, Vd(0.0));
 		valid += simd::select(front, Vd(1.0), Vd(0.0));
 	}
-	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros(), simd::reduce(cost), static_cast<size_t>(simd::reduce(valid))};
-	for (int r = 0, k = 0; r < 6; ++r) {
-		for (int c = r; c < 6; ++c, ++k) s.H(r, c) = simd::reduce(h[k]);
+	PoseSystem s{Mat6{}, Vec6{}, simd::reduce(cost), static_cast<size_t>(simd::reduce(valid))};
+	for (size_t r = 0, k = 0; r < 6; ++r) {
+		for (size_t c = r; c < 6; ++c, ++k) s.H(r, c) = simd::reduce(h[k]);
 		s.b[r] = simd::reduce(g[r]);
 	}
 	accumulateObservations(o, R, t, K, i, X.size(), s);  // tail: last n % W observations
@@ -578,45 +578,45 @@ PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const cv::Affine3d
 }
 
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0
-std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6d& b, double lambda) {
+std::optional<Vec6> solvePoseIncrement(const Mat6& H, const Vec6& b, double lambda) {
 	ZoneScopedN("solvePoseIncrement");
-	cv::Matx66d A = H;
+	Mat6 A = H;
 	double maxDiag = 0.0;
-	for (int i = 0; i < 6; ++i) {
+	for (size_t i = 0; i < 6; ++i) {
 		A(i, i) += lambda * H(i, i);
 		maxDiag = std::max(maxDiag, std::abs(A(i, i)));
 	}
 
-	cv::Matx66d L = cv::Matx66d::eye();
-	cv::Vec6d D;
-	for (int j = 0; j < 6; ++j) {  // D_j = A_jj - sum L_jk^2 D_k,  L_ij = (A_ij - sum L_ik L_jk D_k) / D_j
+	Mat6 L = Mat6::identity();
+	Vec6 D{};
+	for (size_t j = 0; j < 6; ++j) {  // D_j = A_jj - sum L_jk^2 D_k,  L_ij = (A_ij - sum L_ik L_jk D_k) / D_j
 		D[j] = A(j, j);
-		for (int k = 0; k < j; ++k) D[j] -= L(j, k) * L(j, k) * D[k];
+		for (size_t k = 0; k < j; ++k) D[j] -= L(j, k) * L(j, k) * D[k];
 		if (D[j] <= 1e-12 * maxDiag) return std::nullopt;  // also rejects non-positive-definite H
-		for (int i = j + 1; i < 6; ++i) {
+		for (size_t i = j + 1; i < 6; ++i) {
 			L(i, j) = A(i, j);
-			for (int k = 0; k < j; ++k) L(i, j) -= L(i, k) * L(j, k) * D[k];
+			for (size_t k = 0; k < j; ++k) L(i, j) -= L(i, k) * L(j, k) * D[k];
 			L(i, j) /= D[j];
 		}
 	}
 
-	cv::Vec6d x = b;
-	for (int i = 0; i < 6; ++i)       // L y = b
-		for (int k = 0; k < i; ++k) x[i] -= L(i, k) * x[k];
-	for (int i = 0; i < 6; ++i) x[i] /= D[i];
-	for (int i = 5; i >= 0; --i)      // L^T x = D^-1 y
-		for (int k = i + 1; k < 6; ++k) x[i] -= L(k, i) * x[k];
+	Vec6 x = b;
+	for (size_t i = 0; i < 6; ++i)    // L y = b
+		for (size_t k = 0; k < i; ++k) x[i] -= L(i, k) * x[k];
+	for (size_t i = 0; i < 6; ++i) x[i] /= D[i];
+	for (size_t i = 6; i-- > 0;)      // L^T x = D^-1 y
+		for (size_t k = i + 1; k < 6; ++k) x[i] -= L(k, i) * x[k];
 	return x;
 }
 
 // rms = sqrt(mean |r|^2) over valid r;  inliers: sqrt(info) |r| <= HUBER_DELTA
 static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> observations,
-	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	const Pose& T_cw, const Mat3& K) {
 	const auto residuals = computeReprojectionResiduals(observations, T_cw, K);
 	double sum = 0.0;
 	size_t valid = 0, inliers = 0;
 	for (size_t i = 0; i < residuals.size(); ++i) {
-		const double r2 = residuals[i].dot(residuals[i]);
+		const double r2 = residuals[i][0] * residuals[i][0] + residuals[i][1] * residuals[i][1];  // as cv::Point2d::dot
 		if (std::isnan(r2)) continue;
 		sum += r2;
 		++valid;
@@ -627,9 +627,9 @@ static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> o
 
 // repeat: H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
 std::optional<RefineResult> refinePose(std::span<const MapObservation> observations,
-	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, slam::ExecutionMode mode, int maxIterations) {
+	const Pose& initialT_cw, const Mat3& K, slam::ExecutionMode mode, int maxIterations) {
 	ZoneScopedN("refinePose");
-	cv::Affine3d T = initialT_cw;
+	Pose T = initialT_cw;
 	const ObservationsSoA soa = toSoA(observations);
 	const auto systemAt = mode == slam::ExecutionMode::Serial ? accumulatePoseSystemScalar : accumulatePoseSystemSimd;
 	PoseSystem system = systemAt(soa, T, K);
@@ -643,7 +643,7 @@ std::optional<RefineResult> refinePose(std::span<const MapObservation> observati
 			lambda *= 10.0;
 			continue;
 		}
-		const cv::Affine3d candidate = composePose(expSE3(*delta), T);
+		const Pose candidate = composePose(::expSE3(*delta), T);  // :: because slam::expSE3 takes (phi, rho)
 		const PoseSystem next = systemAt(soa, candidate, K);
 		if (next.numValid == system.numValid && next.cost < system.cost) {  // losing points must not count as lower cost
 			T = candidate;
@@ -652,7 +652,7 @@ std::optional<RefineResult> refinePose(std::span<const MapObservation> observati
 		} else {
 			lambda *= 10.0;
 		}
-		if (cv::norm(*delta) < 1e-10) break;
+		if (slam::norm(*delta) < 1e-10) break;
 	}
 
 	const auto [initialRms, ignored] = rmsAndInliers(observations, initialT_cw, K);
@@ -671,9 +671,9 @@ static orb_matches_t inlierMatches(std::span<const PointPair3D> pairs, const Inl
 }
 
 // RANSAC T_cr -> T_cw = T_cr T_rw -> refinePose on map observations -> OK / LOST
-TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Affine3d& referenceT_rw,
-	const orb_matches_t& matches, std::span<const cv::Point3d> mapPoints,
-	const orb_matches_t& mapMatches, const cv::Matx33d& K, slam::ExecutionMode mode) {
+TrackResult trackFrame(const Frame& frame, const Frame& reference, const Pose& referenceT_rw,
+	const orb_matches_t& matches, std::span<const Vec3> mapPoints,
+	const orb_matches_t& mapMatches, const Mat3& K, slam::ExecutionMode mode) {
 	ZoneScopedN("trackFrame");
 	const auto pairs = build3DCorrespondences(reference, frame, matches, K);
 	const auto ransac = estimatePoseRansac(pairs, mode);
@@ -688,14 +688,14 @@ TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Aff
 
 // T_ba = candidate -> current, nullopt if rejected
 std::optional<RansacResult> verifyLoopGeometry(const Frame& current, const Frame& candidate,
-	const orb_matches_t& matches, const cv::Matx33d& K, slam::ExecutionMode mode) {
+	const orb_matches_t& matches, const Mat3& K, slam::ExecutionMode mode) {
 	ZoneScopedN("verifyLoopGeometry");
 	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K), mode);
 }
 
 // Candidate with the most verified inliers: T_cw = T_ck T_kw; LOST if none passes
 TrackResult relocalizeFrame(const Frame& frame,
-	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K, slam::ExecutionMode mode) {
+	std::span<const RelocalizationCandidate> candidates, const Mat3& K, slam::ExecutionMode mode) {
 	ZoneScopedN("relocalizeFrame");
 	TrackResult best;
 	size_t bestInliers = 0;

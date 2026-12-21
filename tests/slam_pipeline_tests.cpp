@@ -1,5 +1,7 @@
 // End-to-end tests use actual image extraction, descriptor matching and RGB-D tracking.
 #include "rgbd_pipeline.hpp"
+#include "loop_closing.hpp"  // internal map steps, tested directly below
+#include "map.hpp"
 
 #include <algorithm>
 #include <array>

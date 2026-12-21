@@ -7,7 +7,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Keep the imported project and both teammates' sources byte-for-byte unchanged.
+# Separate entry point; the imported root CMake project stays as it is.
 get_filename_component(SLAM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(Threads REQUIRED)
@@ -51,15 +51,15 @@ add_library(slam_frontend
     ${SLAM_ROOT}/src/our/kernels.cpp
     ${SLAM_ROOT}/src/our/parallel_extractor.cpp
     ${SLAM_ROOT}/src/our/processor.cpp
-    ${SLAM_ROOT}/src/our/pose_estimation.cpp)
+    ${SLAM_ROOT}/src/our/pose_estimation.cpp
+    ${SLAM_ROOT}/src/our/mapping/thread_pool.cpp
+    ${SLAM_ROOT}/src/our/mapping/execution_context.cpp
+    ${SLAM_ROOT}/src/our/mapping/linalg.cpp)
 target_include_directories(slam_frontend PUBLIC ${SLAM_ROOT}/src/our ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(slam_frontend PUBLIC ${OpenCV_LIBS} Threads::Threads)
 
 set(MAPPING_DIR ${SLAM_ROOT}/src/our/mapping)
 add_library(slam_mapping
-    ${MAPPING_DIR}/thread_pool.cpp
-    ${MAPPING_DIR}/execution_context.cpp
-    ${MAPPING_DIR}/linalg.cpp
     ${MAPPING_DIR}/se3.cpp
     ${MAPPING_DIR}/integration_adapters.cpp
     ${MAPPING_DIR}/teammate_interfaces.cpp
@@ -70,8 +70,7 @@ add_library(slam_mapping
     ${MAPPING_DIR}/map_pipeline.cpp)
 target_include_directories(slam_mapping PUBLIC ${MAPPING_DIR})
 target_link_libraries(slam_mapping PUBLIC slam_frontend Threads::Threads)
-# Person 3's code and everything built on it use C++26; slam_frontend (persons 1 and 2) now builds as C++26 too
-# (project-wide CMAKE_CXX_STANDARD), because the extractor uses C++26 compile-time tables.
+# All targets build as C++26 (project-wide CMAKE_CXX_STANDARD, as implemented by Apple clang 21).
 target_compile_features(slam_mapping PUBLIC cxx_std_26)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(slam_mapping PRIVATE -Wall -Wextra -Wpedantic)

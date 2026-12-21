@@ -7,17 +7,17 @@
 
 #include <algorithm>
 #include <random>
-#include <simd>
+#include "simd_compat.hpp"
 
 // old path: errors (AoS, sqrt, allocation) -> mask (allocation) -> count
-[[gnu::noinline]] size_t count_old(std::span<const PointPair3D> pairs, const cv::Affine3d& T, double thr) {
+[[gnu::noinline]] size_t count_old(std::span<const PointPair3D> pairs, const slam::Pose& T, double thr) {
 	return static_cast<size_t>(std::ranges::count(selectInliers(computeAlignmentErrors(pairs, T), thr), 1));
 }
 
 // countInliersScalar without `#pragma GCC novector`: what the auto-vectorizer makes of the SoA loop
-size_t count_auto(const PairsSoA& p, const cv::Affine3d& T, double thr) {
-	const cv::Matx33d R = T.rotation();
-	const cv::Vec3d t = T.translation();
+size_t count_auto(const PairsSoA& p, const slam::Pose& T, double thr) {
+	const slam::Mat3& R = T.R;
+	const slam::Vec3& t = T.t;
 	const double t2 = thr * thr;
 	size_t c = 0;
 	for (size_t i = 0; i < p.ax.size(); ++i) {
@@ -30,33 +30,40 @@ size_t count_auto(const PairsSoA& p, const cv::Affine3d& T, double thr) {
 }
 
 // b = T a + 5 mm noise for inliers, a random point for outliers
-static std::vector<PointPair3D> syntheticPairs(const cv::Affine3d& T, size_t n, double outlierRatio) {
+static std::vector<PointPair3D> syntheticPairs(const slam::Pose& T, size_t n, double outlierRatio) {
 	std::mt19937 rng(7);
 	std::uniform_real_distribution<double> U(0, 1);
 	std::normal_distribution<double> G(0, 0.005);
 	std::vector<PointPair3D> pairs;
 	for (size_t i = 0; i < n; ++i) {
-		const cv::Vec3d a(2 * U(rng) - 1, 2 * U(rng) - 1, 1 + 3 * U(rng));
-		const cv::Vec3d b = U(rng) < outlierRatio ? cv::Vec3d(4 * U(rng) - 2, 4 * U(rng) - 2, 1 + 3 * U(rng))
-		                                          : T * a + cv::Vec3d(G(rng), G(rng), G(rng));
-		pairs.push_back({{a[0], a[1], a[2]}, {b[0], b[1], b[2]}, i, i});
+		const double ax = 2 * U(rng) - 1, ay = 2 * U(rng) - 1, az = 1 + 3 * U(rng);
+		const slam::Vec3 a = slam::makeVec3(ax, ay, az);
+		slam::Vec3 b;
+		if (U(rng) < outlierRatio) {
+			const double bx = 4 * U(rng) - 2, by = 4 * U(rng) - 2, bz = 1 + 3 * U(rng);
+			b = slam::makeVec3(bx, by, bz);
+		} else {
+			const double nx = G(rng), ny = G(rng), nz = G(rng);
+			b = slam::transformPoint(T, a) + slam::makeVec3(nx, ny, nz);
+		}
+		pairs.push_back({a, b, i, i});
 	}
 	return pairs;
 }
 
 int main(int argc, char** argv) {
-	const cv::Affine3d T_true = expSE3(cv::Vec6d(0.05, -0.02, 0.03, 0.02, -0.04, 0.01));
+	const slam::Pose T_true = ::expSE3(slam::Vec6{{0.05, -0.02, 0.03, 0.02, -0.04, 0.01}});
 	const auto pairs = argc > 1 ? readPoseInput(argv[1]).pairs : syntheticPairs(T_true, 201, 0.3);
 	if (pairs.empty()) { std::printf("cannot read pairs from %s\n", argv[1]); return 1; }
 	const auto ransac = estimatePoseRansac(pairs);  // a realistic hypothesis: RANSAC's own answer
-	const cv::Affine3d T = ransac ? ransac->T_ba : T_true;
+	const slam::Pose T = ransac ? ransac->T_ba : T_true;
 	const double thr = RANSAC_THRESHOLD;
 	const PairsSoA soa = toSoA(pairs);
 	const size_t n = pairs.size();
 	keep(soa.ax.data()); keep(soa.bx.data());
 
 	const size_t ref = count_old(pairs, T, thr);
-	std::printf("W = %zu doubles per vec, %zu pairs, %zu inliers\n", std::simd::vec<double>::size(), n, ref);
+	std::printf("W = %zu doubles per vec, %zu pairs, %zu inliers\n", simd_api::vec<double>::size(), n, ref);
 	if (countInliersScalar(soa, T, thr) != ref || count_auto(soa, T, thr) != ref || countInliersSimd(soa, T, thr) != ref)
 		std::printf("WRONG: some version disagrees with count_old\n");
 

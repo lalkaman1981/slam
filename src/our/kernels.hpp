@@ -6,7 +6,7 @@
 #include <opencv2/core.hpp>
 
 #include "compile_time.hpp"
-#include "feature_extractor.hpp"
+#include "feature_extractor_internal.hpp"
 
 namespace pe {
 

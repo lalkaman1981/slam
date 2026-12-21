@@ -39,16 +39,6 @@ struct ObservationResidual {
     bool inFront = false;
 };
 
-struct BAResult {
-    int optimizedKeyframes = 0;
-    int fixedKeyframes = 0;
-    int optimizedPoints = 0;
-    int observations = 0;
-    double initialCost = 0.0;
-    double finalCost = 0.0;
-    int outliersRemoved = 0;
-};
-
 struct LandmarkRefinement {
     int landmarkId = -1;
     Vec3 position{};

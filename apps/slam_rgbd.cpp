@@ -1,3 +1,4 @@
+#include "pose_estimation.hpp" // DEPTH_SCALE, MIN_DEPTH, MAX_DEPTH
 #include "rgbd_pipeline.hpp"
 
 #include <opencv2/imgcodecs.hpp>

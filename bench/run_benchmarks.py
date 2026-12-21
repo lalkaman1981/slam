@@ -32,7 +32,7 @@ VARIANTS = {
     "features": ["serial", "opencv", "parallel"],
     "pose": ["serial", "opencv", "simd"],
     "mapping": ["serial", "opencv", "simd", "parallel"],
-    "pipeline": ["serial", "opencv", "parallel"],
+    "pipeline": ["serial", "opencv", "simd", "parallel"],
 }
 LABELS = {"serial": "Serial Implementation (ours)", "simd": "SIMD Implementation (ours)",
           "parallel": "Parallel Implementation (ours)", "opencv": "OpenCV Implementation"}
@@ -53,7 +53,7 @@ PLOTS = {
              "Number of correspondences (3D-3D pairs and 3D-2D observations)", "Pose Estimation Time (ms)"),
     "mapping": ("Serial vs SIMD vs Parallel vs OpenCV Mapping (Cholesky Solve) Performance",
                 "System size (6 unknowns per keyframe)", "Cholesky Solve Time (ms)"),
-    "pipeline": ("Serial vs Parallel vs OpenCV Whole Pipeline Performance",
+    "pipeline": ("Serial vs SIMD vs Parallel vs OpenCV Whole Pipeline Performance",
                  f"Side length in pixels ({PIPELINE_FRAMES}-frame RGB-D sequence)", "Pipeline Time (ms)"),
 }
 

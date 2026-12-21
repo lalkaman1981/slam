@@ -1,10 +1,15 @@
 #include "rgbd_pipeline.hpp"
+#include "mapping/integration_adapters.hpp"
+#include "mapping/map.hpp"
+#include "pose_estimation.hpp"
 #include "processor.hpp"
 #include "profiling.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -45,14 +50,45 @@ pipeline_threads_t poolThreads(const PipelineConfig &config) {
 }
 } // namespace
 
-RgbdPipeline::RgbdPipeline(const PipelineConfig &config)
+struct RgbdPipeline::State {
+    explicit State(const PipelineConfig &config);
+    PipelineResult process(const cv::Mat &image, const cv::Mat &depth, double timestamp);
+    Pose recordedPose(size_t index) const;
+    TrackingResult associateMap(const ::Frame &frame, const Pose &initialPose, const std::vector<int> &seedIds,
+                                bool relocalized);
+
+    PipelineConfig config_;
+    pipeline_threads_t threads_;
+    execution_context context_; // map pool
+    execution_context relocalizationContext_;
+    Map map_;
+    int nextFrameId_ = 0;
+    std::optional<double> lastTimestamp_;
+    std::optional<::Frame> previous_;
+    size_t previousRecord_ = 0;
+    std::vector<int> previousLandmarks_;
+    std::map<int, ::Frame> keyframeImages_;
+    bool wasLost_ = false;
+};
+
+RgbdPipeline::RgbdPipeline(const PipelineConfig &config) : state_(std::make_unique<State>(config)) {}
+RgbdPipeline::RgbdPipeline(RgbdPipeline &&) noexcept = default;
+RgbdPipeline &RgbdPipeline::operator=(RgbdPipeline &&) noexcept = default;
+RgbdPipeline::~RgbdPipeline() = default;
+
+PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth, double timestamp) {
+    return state_->process(image, depth, timestamp);
+}
+const Map &RgbdPipeline::map() const { return state_->map_; }
+const pipeline_threads_t &RgbdPipeline::threads() const { return state_->threads_; }
+
+RgbdPipeline::State::State(const PipelineConfig &config)
     : config_(checkedConfig(config)), threads_(poolThreads(config_)),
-      context_(std::make_unique<execution_context>(config_.mode, threads_.mapping, "map worker")),
-      relocalizationContext_(
-          std::make_unique<execution_context>(config_.mode, threads_.relocalization, "track worker")),
+      context_(config_.mode, threads_.mapping, "map worker"),
+      relocalizationContext_(config_.mode, threads_.relocalization, "track worker"),
       map_(createMap(config_.camera, config_.mapping)) {}
 
-Pose RgbdPipeline::recordedPose(size_t index) const {
+Pose RgbdPipeline::State::recordedPose(size_t index) const {
     const auto &record = map_.frameRecords.at(index);
     Pose relative = record.T_cr;
     int id = record.referenceKeyframeId;
@@ -63,8 +99,8 @@ Pose RgbdPipeline::recordedPose(size_t index) const {
     return composePose(relative, map_.keyframes.at(id).T_cw);
 }
 
-TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &initialPose,
-                                          const std::vector<int> &seedIds, bool relocalized) {
+TrackingResult RgbdPipeline::State::associateMap(const ::Frame &frame, const Pose &initialPose,
+                                                 const std::vector<int> &seedIds, bool relocalized) {
     ZoneScopedN("associateMap");
     TrackingResult tracking;
     tracking.ok = true; // incoming pose has already passed upstream depth RANSAC
@@ -75,9 +111,9 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
     if (local.keyframeIds.empty())
         local = selectLocalMap(map_, map_.keyframes.at(map_.lastKeyframeId).landmarkIds);
     tracking.referenceKeyframeId = local.referenceKeyframeId;
-    const auto visible = findVisibleLandmarks(map_, local, initialPose, map_.camera, *context_);
+    const auto visible = findVisibleLandmarks(map_, local, initialPose, map_.camera, context_);
     std::vector<MapCandidate> candidates;
-    std::vector<cv::Point3d> points;
+    std::vector<Vec3> points;
     std::vector<int> ids;
     for (const auto &view : visible) {
         const auto &lm = map_.landmarks.at(view.landmarkId);
@@ -87,7 +123,7 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
         // A representative point has no camera orientation, so angle filtering is off; geometry decides.
         candidates.push_back(
             {descriptor, static_cast<float>(view.u), static_cast<float>(view.v), view.predictedLevel});
-        points.emplace_back(lm.position[0], lm.position[1], lm.position[2]);
+        points.push_back(lm.position);
         ids.push_back(view.landmarkId);
         tracking.visibleLandmarkIds.push_back(view.landmarkId);
     }
@@ -101,9 +137,8 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
         if (id < 0 || !usedLandmarks.insert(id).second) continue;
         auto it = std::find(ids.begin(), ids.end(), id);
         if (it == ids.end()) {
-            const auto &point = map_.landmarks.at(id).position;
             matches.emplace(feature, points.size());
-            points.emplace_back(point[0], point[1], point[2]);
+            points.push_back(map_.landmarks.at(id).position);
             ids.push_back(id);
         } else
             matches.emplace(feature, static_cast<size_t>(it - ids.begin()));
@@ -114,27 +149,29 @@ TrackingResult RgbdPipeline::associateMap(const ::Frame &frame, const Pose &init
     }
     const auto K = toCameraMatrix(map_.camera);
     const auto observations = ::buildMapObservations(frame, points, matches);
-    const auto refined = ::refinePose(observations, toTrackingPose(initialPose), K, config_.mode);
-    if (refined && refined->numInliers >= MIN_INLIERS) tracking.T_cw = toMappingPose(refined->T_cw);
+    const auto refined = ::refinePose(observations, initialPose, K, config_.mode);
+    if (refined && refined->numInliers >= MIN_INLIERS) tracking.T_cw = refined->T_cw;
 
     // Only geometrically verified map matches may become persistent observations.
-    const auto T = toTrackingPose(tracking.T_cw);
+    const Pose &T = tracking.T_cw;
     for (const auto &[feature, point] : matches) {
         const auto &f = frame.features.at(feature);
         const double scale = std::pow(1.3, f.candidate.level);
-        const cv::Point2d pixel(f.candidate.coords.first * scale, f.candidate.coords.second * scale);
-        const auto pc = ::transformPoints(std::span<const cv::Point3d>(&points.at(point), 1), T).front();
+        const Vec2 pixel{{f.candidate.coords.first * scale, f.candidate.coords.second * scale}};
+        const Vec3 pc = ::transformPoints(std::span<const Vec3>(&points.at(point), 1), T).front();
         const auto projected = ::project(pc, K);
-        if (!projected || cv::norm(*projected - pixel) > HUBER_DELTA * scale) continue;
-        const auto measuredDepth = ::readValidDepth(frame, {cvRound(pixel.x), cvRound(pixel.y)});
-        if (measuredDepth && std::abs(pc.z - *measuredDepth) > std::max(0.05, 0.02 * *measuredDepth))
+        if (!projected) continue;
+        const Vec2 error = *projected - pixel;
+        if (std::sqrt(error[0] * error[0] + error[1] * error[1]) > HUBER_DELTA * scale) continue;
+        const auto measuredDepth = ::readValidDepth(frame, {cvRound(pixel[0]), cvRound(pixel[1])});
+        if (measuredDepth && std::abs(pc[2] - *measuredDepth) > std::max(0.05, 0.02 * *measuredDepth))
             continue;
         tracking.landmarkIds.at(feature) = ids.at(point);
     }
     return tracking;
 }
 
-PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth, double timestamp) {
+PipelineResult RgbdPipeline::State::process(const cv::Mat &image, const cv::Mat &depth, double timestamp) {
     ZoneScopedN("frame");
     if (image.empty() || image.depth() != CV_8U ||
         (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) ||
@@ -165,7 +202,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
         if (previous_ && !wasLost_) {
             const auto matches = ::match_frames(previous_->features, frame.features);
             result.matches = matches.size();
-            pose = ::trackFrame(frame, *previous_, toTrackingPose(recordedPose(previousRecord_)), matches, {},
+            pose = ::trackFrame(frame, *previous_, recordedPose(previousRecord_), matches, {},
                                 {}, toCameraMatrix(map_.camera), config_.mode);
             for (const auto &[ref, current] : pose.inlierMatches) {
                 if (ref < previousLandmarks_.size()) seedIds.at(current) = previousLandmarks_[ref];
@@ -183,7 +220,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
                 }
             }
             // Each keyframe's score goes to its own slot, so the ranking below is the same for any thread count.
-            relocalizationContext_->parallel_for(
+            relocalizationContext_.parallel_for(
                 scores.size(), 1, [&scores, &cachedFrames, &frame](std::size_t begin, std::size_t end) {
                     for (std::size_t i = begin; i < end; ++i)
                         scores[i].first = ::score_keyframe_similarity(frame.features, cachedFrames[i]->features);
@@ -195,8 +232,7 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
                 const int id = scores[i].second;
                 const auto &cached = keyframeImages_.at(id);
                 const auto matches = ::match_frames(cached.features, frame.features);
-                const RelocalizationCandidate candidate{cached, toTrackingPose(map_.keyframes.at(id).T_cw),
-                                                        matches};
+                const RelocalizationCandidate candidate{cached, map_.keyframes.at(id).T_cw, matches};
                 const auto recovered = ::relocalizeFrame(frame, {&candidate, 1}, toCameraMatrix(map_.camera), config_.mode);
                 if (recovered.status != TrackingStatus::OK ||
                     recovered.inlierMatches.size() <= pose.inlierMatches.size())
@@ -212,14 +248,14 @@ PipelineResult RgbdPipeline::process(const cv::Mat &image, const cv::Mat &depth,
         }
         result.inliers = pose.inlierMatches.size();
         if (pose.status == TrackingStatus::OK)
-            tracking = associateMap(frame, toMappingPose(pose.T_cw), seedIds, result.relocalized);
+            tracking = associateMap(frame, pose.T_cw, seedIds, result.relocalized);
         result.trackingSeconds = secondsSince(start);
     }
 
     start = Clock::now();
     result.mapping = [&] {
         ZoneScopedN("stage: map");
-        return updateMap(map_, mapped, tracking, *context_);
+        return updateMap(map_, mapped, tracking, context_);
     }();
     result.mappingSeconds = secondsSince(start);
     result.initialized = result.mapping.initialized;

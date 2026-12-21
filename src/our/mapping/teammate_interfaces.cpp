@@ -29,15 +29,14 @@ double scoreKeyframeSimilarity(const Frame &a, const Frame &b) {
 }
 
 Vec3 backProject(double u, double v, double depth, const CameraIntrinsics &camera) {
-    const cv::Point3d point = ::backProject({u, v}, depth, toCameraMatrix(camera));
-    return makeVec3(point.x, point.y, point.z);
+    return ::backProject(Vec2{{u, v}}, depth, toCameraMatrix(camera));
 }
 
 bool project(const Vec3 &pointCamera, const CameraIntrinsics &camera, double &u, double &v) {
-    const auto pixel = ::project({pointCamera[0], pointCamera[1], pointCamera[2]}, toCameraMatrix(camera));
+    const auto pixel = ::project(pointCamera, toCameraMatrix(camera));
     if (!pixel) return false;
-    u = pixel->x;
-    v = pixel->y;
+    u = (*pixel)[0];
+    v = (*pixel)[1];
     return std::isfinite(u) && std::isfinite(v) && u >= 0.0 && u < camera.width && v >= 0.0 &&
            v < camera.height;
 }
@@ -48,11 +47,10 @@ Pose estimateRigidTransform(const std::vector<Vec3> &source, const std::vector<V
     std::vector<PointPair3D> pairs;
     pairs.reserve(source.size());
     for (std::size_t i = 0; i < source.size(); ++i)
-        pairs.push_back(
-            {{source[i][0], source[i][1], source[i][2]}, {target[i][0], target[i][1], target[i][2]}, i, i});
+        pairs.push_back({source[i], target[i], i, i});
     const auto pose = ::estimateRigidTransform(pairs);
     if (!pose) throw std::invalid_argument("rigid alignment needs three nondegenerate point pairs");
-    return toMappingPose(*pose);
+    return *pose;
 }
 
 LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candidate,
@@ -62,7 +60,7 @@ LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candida
     result.inliers.assign(matches.size(), false);
     std::vector<PointPair3D> pairs;
     std::vector<std::size_t> originalIndices;
-    const cv::Matx33d K = toCameraMatrix(camera);
+    const Mat3 K = toCameraMatrix(camera);
     for (std::size_t i = 0; i < matches.size(); ++i) {
         const Match &match = matches[i];
         if (match.queryIdx < 0 || match.trainIdx < 0) continue;
@@ -79,13 +77,13 @@ LoopGeometryResult verifyLoopGeometry(const Frame &current, const Frame &candida
         const Keypoint &currentPoint = current.keypoints[query];
         const Keypoint &candidatePoint = candidate.keypoints[train];
         // Matches go current -> candidate, RANSAC candidate -> current; per-feature depths avoid overlaps.
-        pairs.push_back({::backProject({candidatePoint.u, candidatePoint.v}, candidateDepth, K),
-                         ::backProject({currentPoint.u, currentPoint.v}, currentDepth, K), train, query});
+        pairs.push_back({::backProject(Vec2{{candidatePoint.u, candidatePoint.v}}, candidateDepth, K),
+                         ::backProject(Vec2{{currentPoint.u, currentPoint.v}}, currentDepth, K), train, query});
         originalIndices.push_back(i);
     }
     const auto geometry = ::estimatePoseRansac(pairs);
     if (!geometry) return result;
-    result.T_current_candidate = toMappingPose(geometry->T_ba);
+    result.T_current_candidate = geometry->T_ba;
     const auto errors = ::computeAlignmentErrors(pairs, geometry->T_ba);
     double totalError = 0.0;
     for (std::size_t i = 0; i < pairs.size(); ++i) {
@@ -112,11 +110,11 @@ LoopGeometryResult verifyLoopGeometry(std::span<const Vec3> currentPoints,
         if (!std::all_of(a.data.begin(), a.data.end(), [](double x) { return std::isfinite(x); }) ||
             !std::all_of(b.data.begin(), b.data.end(), [](double x) { return std::isfinite(x); }))
             continue;
-        pairs.push_back({{a[0], a[1], a[2]}, {b[0], b[1], b[2]}, i, i});
+        pairs.push_back({a, b, i, i});
     }
     const auto geometry = ::estimatePoseRansac(pairs);
     if (!geometry) return result;
-    result.T_current_candidate = toMappingPose(geometry->T_ba);
+    result.T_current_candidate = geometry->T_ba;
     const auto errors = ::computeAlignmentErrors(pairs, geometry->T_ba);
     for (std::size_t i = 0; i < pairs.size(); ++i) {
         if (!geometry->inliers[i]) continue;

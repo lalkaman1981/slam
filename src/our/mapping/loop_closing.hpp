@@ -24,19 +24,6 @@ struct LoopGeometry {
     double meanReprojectionChi2 = std::numeric_limits<double>::infinity();
 };
 
-struct LoopClosureResult {
-    bool detected = false;
-    bool closed = false;
-    int loopKeyframeId = -1;
-    int candidates = 0;
-    int matches = 0;
-    int fusedLandmarks = 0;
-    int correctedKeyframes = 0;
-    PoseGraphResult graph;
-    int graphEdges = 0;
-    int loopEdgesInGraph = 0;
-};
-
 // Sec. VII-A candidates (score >= s_min, three consecutive consistent groups); updates map.consistentGroups.
 std::vector<int> findLoopCandidates(Map &map, int keyframeId, const execution_context &context);
 

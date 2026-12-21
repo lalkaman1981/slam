@@ -1,9 +1,9 @@
 // bench_matrix_backends: the three pose_estimation hot kernels with every matrix backend, on real TUM frame pairs.
 // Usage: bench_matrix_backends [DATASET] [--pairs N] [--reps R]
-// Exits 1 if any backend disagrees with opencv (inlier masks equal, values within 1e-9 relative).
+// Exits 1 if any backend disagrees with pose_estimation (inlier masks equal, values within 1e-9 relative).
 
 #include "kernels.hpp"
-#include "pose_estimation.hpp"
+#include "pose_estimation_internal.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -20,11 +20,11 @@ namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- input: real frame pairs
 
-struct PairInput {                       // one frame pair, in OpenCV types
+struct PairInput {                       // one frame pair, in pose_estimation's slam types
 	std::vector<PointPair3D> pairs;
 	std::vector<PointPair3D> inliers;    // RANSAC inliers: Horn's refit input
-	cv::Affine3d T_ba;
-	std::vector<cv::Point2d> residuals;  // frame-B observations of frame-A points, at T_ba
+	slam::Pose T_ba;
+	std::vector<slam::Vec2> residuals;   // frame-B observations of frame-A points, at T_ba
 	std::vector<Jacobian26> jacobians;
 	std::vector<double> information;
 };
@@ -59,8 +59,8 @@ static std::vector<Frame> loadFrames(const fs::path& dataset, size_t n) {
 	return frames;
 }
 
-// match -> 3D pairs -> RANSAC (opencv reference) -> 3D-2D observations of A's points in B
-static std::vector<PairInput> loadPairs(const fs::path& dataset, size_t numPairs, const cv::Matx33d& K) {
+// match -> 3D pairs -> RANSAC (pose_estimation) -> 3D-2D observations of A's points in B
+static std::vector<PairInput> loadPairs(const fs::path& dataset, size_t numPairs, const slam::Mat3& K) {
 	const auto frames = loadFrames(dataset, numPairs + 1);
 	std::vector<PairInput> inputs;
 	for (size_t f = 0; f + 1 < frames.size(); ++f) {
@@ -69,7 +69,7 @@ static std::vector<PairInput> loadPairs(const fs::path& dataset, size_t numPairs
 		const auto ransac = estimatePoseRansac(in.pairs);
 		if (!ransac) continue;
 		in.T_ba = ransac->T_ba;
-		std::vector<cv::Point3d> mapPoints;
+		std::vector<slam::Vec3> mapPoints;
 		orb_matches_t mapMatches;        // idxB -> index in mapPoints
 		for (size_t i = 0; i < in.pairs.size(); ++i) {
 			if (ransac->inliers[i]) in.inliers.push_back(in.pairs[i]);
@@ -88,12 +88,12 @@ static std::vector<PairInput> loadPairs(const fs::path& dataset, size_t numPairs
 // ---------------------------------------------------------------- conversion (outside timing)
 
 // out(i, j) = m(i, j); vectors (C == 1) through v[i]
-template <class M, int R, int C> M fromCv(const cv::Matx<double, R, C>& m) {
+template <class M, std::size_t R, std::size_t C> M fromSlam(const slam::Matrix<R, C>& m) {
 	M out = zeros<M>();
-	for (int i = 0; i < R; ++i)
-		for (int j = 0; j < C; ++j)
-			if constexpr (C == 1) out[i] = m(i, 0);
-			else out(i, j) = m(i, j);
+	for (std::size_t i = 0; i < R; ++i)
+		for (std::size_t j = 0; j < C; ++j)
+			if constexpr (C == 1) out[static_cast<int>(i)] = m(i, 0);
+			else out(static_cast<int>(i), static_cast<int>(j)) = m(i, j);
 	return out;
 }
 
@@ -127,17 +127,17 @@ template <class B> BackendInput<B> convert(const PairInput& in) {
 	using Vec3 = typename B::Vec3;
 	BackendInput<B> out;
 	for (const auto& p : in.pairs) {
-		out.a.push_back(fromCv<Vec3>(cv::Vec3d(p.a)));
-		out.b.push_back(fromCv<Vec3>(cv::Vec3d(p.b)));
+		out.a.push_back(fromSlam<Vec3>(p.a));
+		out.b.push_back(fromSlam<Vec3>(p.b));
 	}
-	out.T = {fromCv<typename B::Mat3>(in.T_ba.rotation()), fromCv<Vec3>(in.T_ba.translation())};
+	out.T = {fromSlam<typename B::Mat3>(in.T_ba.R), fromSlam<Vec3>(in.T_ba.t)};
 	if constexpr (MatrixBackend<B>) {
 		for (const auto& p : in.inliers) {
-			out.inlierA.push_back(fromCv<Vec3>(cv::Vec3d(p.a)));
-			out.inlierB.push_back(fromCv<Vec3>(cv::Vec3d(p.b)));
+			out.inlierA.push_back(fromSlam<Vec3>(p.a));
+			out.inlierB.push_back(fromSlam<Vec3>(p.b));
 		}
-		for (const auto& r : in.residuals) out.residuals.push_back(fromCv<typename B::Vec2>(cv::Vec2d(r.x, r.y)));
-		for (const auto& J : in.jacobians) out.jacobians.push_back(fromCv<typename B::Mat26>(J));
+		for (const auto& r : in.residuals) out.residuals.push_back(fromSlam<typename B::Vec2>(r));
+		for (const auto& J : in.jacobians) out.jacobians.push_back(fromSlam<typename B::Mat26>(J));
 		out.information = in.information;
 	}
 	return out;
@@ -191,7 +191,7 @@ static bool matches(const std::vector<double>& ref, const std::vector<double>& g
 	return diff <= 1e-9 * scale;
 }
 
-// opencv reference = the real pose_estimation functions, so the template copies are checked too
+// reference = the real pose_estimation functions, so the template copies are checked too
 static Results library(const std::vector<PairInput>& inputs) {
 	Results res;
 	for (const auto& in : inputs) {
@@ -199,8 +199,8 @@ static Results library(const std::vector<PairInput>& inputs) {
 		for (const double e : errors) res.mask.push_back(e <= RANSAC_THRESHOLD);
 		res.errors.insert(res.errors.end(), errors.begin(), errors.end());
 		const auto T = ::estimateRigidTransform(in.inliers);
-		const auto R = T ? flat(T->rotation(), 3, 3) : std::vector<double>(9, NAN);
-		const auto t = T ? flat(T->translation(), 3) : std::vector<double>(3, NAN);
+		const auto R = T ? flat(T->R, 3, 3) : std::vector<double>(9, NAN);
+		const auto t = T ? flat(T->t, 3) : std::vector<double>(3, NAN);
 		res.horn.insert(res.horn.end(), R.begin(), R.end());
 		res.horn.insert(res.horn.end(), t.begin(), t.end());
 		std::vector<MapObservation> obs;
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--reps" && i + 1 < argc) reps = std::stoi(argv[++i]);
 		else dataset = arg;
 	}
-	const cv::Matx33d K(525.0, 0, 319.5, 0, 525.0, 239.5, 0, 0, 1);  // TUM default, as apps/slam_rgbd.cpp
+	const slam::Mat3 K{{525.0, 0, 319.5, 0, 525.0, 239.5, 0, 0, 1}};  // TUM default, as apps/slam_rgbd.cpp
 
 	const auto inputs = loadPairs(dataset, numPairs, K);
 	if (inputs.empty()) { std::fprintf(stderr, "no frame pair passed RANSAC\n"); return 1; }
@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
 		const bool full = !r.horn.empty();
 		const bool good = r.mask == lib.mask && matches(lib.errors, r.errors) &&
 			(!full || (matches(lib.horn, r.horn) && matches(lib.system, r.system)));
-		if (!good) std::fprintf(stderr, "MISMATCH: %s differs from opencv\n", name.c_str());
+		if (!good) std::fprintf(stderr, "MISMATCH: %s differs from pose_estimation\n", name.c_str());
 		ok = ok && good;
 	};
 	check("opencv", run(cvIn));
@@ -338,6 +338,6 @@ int main(int argc, char** argv) {
 		std::printf("%-24s %-24s %12.0f %12.0f\n", row.kernel.c_str(), row.backend.c_str(),
 			quantile(row.nsPerCall, 0.5), quantile(row.nsPerCall, 0.95));
 	std::printf("\nns per call, %d reps after %d warm-up; Horn's 4x4 eigen step is cv::eigen in every backend\n", reps, warmup);
-	std::printf("checksum %.17g\nall backends match opencv\n", checksum);
+	std::printf("checksum %.17g\nall backends match pose_estimation\n", checksum);
 	return 0;
 }

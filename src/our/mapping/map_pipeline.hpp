@@ -4,9 +4,8 @@
 
 #include <string>
 
-#include "bundle_adjustment.hpp"
-#include "loop_closing.hpp"
-#include "map.hpp"
+#include "execution_context.hpp"
+#include "map_types.hpp"
 
 namespace slam {
 

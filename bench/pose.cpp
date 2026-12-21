@@ -9,14 +9,14 @@ long long run(const std::string& path) {
     std::vector<cv::Point3d> from, to, object;
     std::vector<cv::Point2d> image;
     for (const auto& p : input.pairs) {
-        from.push_back(p.a);
-        to.push_back(p.b);
+        from.push_back(to_cv(p.a));
+        to.push_back(to_cv(p.b));
     }
     for (const auto& o : input.observations) {
-        object.push_back(o.pointWorld);
-        image.push_back(o.pixel);
+        object.push_back(to_cv(o.pointWorld));
+        image.push_back(to_cv(o.pixel));
     }
-    const cv::Mat K(input.K);
+    const cv::Mat K(to_cv(input.K));
     cv::Mat affine, inliers, rvec, tvec;
 
     auto start_time = get_current_time_fenced();
@@ -30,12 +30,12 @@ long long run(const std::string& path) {
 #else
     auto start_time = get_current_time_fenced();
     const auto ransac = estimatePoseRansac(input.pairs, bench_mode);
-    const auto refined = refinePose(input.observations, ransac ? ransac->T_ba : cv::Affine3d::Identity(), input.K, bench_mode);
+    const auto refined = refinePose(input.observations, ransac ? ransac->T_ba : slam::Pose{}, input.K, bench_mode);
     auto finish_time = get_current_time_fenced();
     auto total_time = finish_time - start_time;
 
     sink = sink + (ransac ? static_cast<long long>(ransac->numInliers) : -1) +
-           (refined ? micro(refined->T_cw.translation()[0]) : -1);
+           (refined ? micro(refined->T_cw.t[0]) : -1);
 #endif
     return to_ns(total_time);
 }

@@ -13,14 +13,23 @@ struct Pose {
 };
 
 constexpr Vec3 transformPoint(const Pose &T, const Vec3 &p) { return T.R * p + T.t; }
-// composePose, inversePose, expSE3 and logSE3 call person 2's implementation (integration_adapters.hpp).
-Pose composePose(const Pose &a, const Pose &b); // a * b
-Pose inversePose(const Pose &T);
+
+} // namespace slam
+
+// Person 2's SE(3) in pose_estimation.cpp, the only implementation; the mapping code calls it as slam::composePose.
+slam::Pose composePose(const slam::Pose &a, const slam::Pose &b); // a * b
+slam::Pose inversePose(const slam::Pose &T);
+
+namespace slam {
+
+using ::composePose;
+using ::inversePose;
 Vec3 cameraCenter(const Pose &T_cw); // camera origin in world coordinates
 
 Mat3 expSO3(const Vec3 &omega);
 Vec3 logSO3(const Mat3 &R);
-// Twist order is [omega, upsilon] (rotation first, as g2o SE3Quat); increments apply on the left.
+// Twist order is [omega, upsilon] (rotation first, as g2o SE3Quat); person 2's ::expSE3 takes (rho, phi).
+// Increments apply on the left.
 Pose expSE3(const Vec6 &xi);
 Vec6 logSE3(const Pose &T);
 Pose applyLeftIncrement(const Pose &T, const Vec6 &delta);

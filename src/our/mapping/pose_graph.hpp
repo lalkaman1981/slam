@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "linalg.hpp"
-#include "slam_types.hpp"
+#include "map_types.hpp"
 
 namespace slam {
 
@@ -38,12 +38,6 @@ struct GraphSystem {
     std::vector<double> b;
     std::vector<int> variableOfNode; // -1 for fixed nodes
     double chi2 = 0.0;
-};
-
-struct PoseGraphResult {
-    double initialChi2 = 0.0;
-    double finalChi2 = 0.0;
-    int iterations = 0;
 };
 
 std::size_t addGraphNode(PoseGraph &graph, int keyframeId, const Pose &T_iw, bool fixed);

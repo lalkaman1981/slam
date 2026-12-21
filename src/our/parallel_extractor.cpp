@@ -3,13 +3,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <opencv2/imgproc.hpp>
 
+#include "feature_extractor_internal.hpp"
 #include "kernels.hpp"
-#include "thread_pool.hpp"
+#include "mapping/execution_context.hpp"
 
 namespace pe {
 
@@ -53,7 +53,9 @@ private:
 }  // namespace
 
 ParallelExtractor::ParallelExtractor(ExtractOptions options)
-    : options_(options), pool_(std::make_unique<ThreadPool>(options.threads)) {}
+    : options_(options),
+      pool_(std::make_unique<slam::execution_context>(slam::ExecutionMode::Parallel,
+                                                      std::max(options.threads, 1U), "extract worker")) {}
 
 ParallelExtractor::~ParallelExtractor() = default;
 
@@ -66,10 +68,12 @@ std::vector<ORB_Descriptor> ParallelExtractor::extract(const cv::Mat& gray, cons
     if (params.scale <= 1.0) throw std::invalid_argument("scale must be > 1");
 
     const bool simd = options_.simd;
-    ThreadPool& pool = *pool_;
-    auto run = [&](const char* stage, std::size_t n, const std::function<void(std::size_t)>& fn) {
+    const slam::execution_context& pool = *pool_;
+    auto run = [&](const char* stage, std::size_t n, auto&& fn) {
         ZoneTransientN(stage_zone, stage, true);  // transient: the name is a runtime string
-        pool.parallel_for(n, fn);
+        pool.parallel_for(n, 1, [&fn](std::size_t begin, std::size_t end) {  // grain 1: tasks are claimed one by one
+            for (std::size_t i = begin; i < end; ++i) fn(i);
+        });
     };
     StageTimes t;
     Stopwatch watch;

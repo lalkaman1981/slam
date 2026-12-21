@@ -11,8 +11,6 @@ brief_desc_t toTrackingDescriptor(const Descriptor &descriptor);
 std::vector<ORB_Descriptor> toTrackingFeatures(const Frame &frame);
 Frame toMappingFrame(const ::Frame &frame, int id, double timestamp, const CameraIntrinsics &camera);
 
-Pose toMappingPose(const cv::Affine3d &pose);
-cv::Affine3d toTrackingPose(const Pose &pose);
-cv::Matx33d toCameraMatrix(const CameraIntrinsics &camera);
+Mat3 toCameraMatrix(const CameraIntrinsics &camera);
 
 } // namespace slam

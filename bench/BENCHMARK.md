@@ -8,7 +8,7 @@ The setup has two parts.
 
 1. **C++ binaries.** Each operation has one source file, `bench/<operation>.cpp`. CMake builds it once per variant into `bench/compiled/`:
    - `<operation>_serial` runs our code in serial mode.
-   - `<operation>_simd` runs our code in SIMD mode (mapping only).
+   - `<operation>_simd` runs our code in SIMD mode (mapping and pipeline).
    - `<operation>_parallel` runs our code in parallel mode (features, mapping and pipeline).
    - `<operation>_opencv` runs the closest OpenCV counterpart.
 
@@ -19,6 +19,7 @@ The setup has two parts.
 The binaries and all of our code they measure are compiled with `-O2`. Person 2 has serial and SIMD (`std::simd`) versions of the RANSAC inlier count and the refinement sums; `results/pose.png` was made before the SIMD version and shows serial against OpenCV. Person 1's extractor also has a parallel version with NEON kernels (commit `966625c`):
 
 - the `serial` variants call it with `use_simd = false` and `threads = 1`, its scalar single-thread path, which is the code the December 12 serial lines measured;
+- the pipeline `simd` variant calls it with NEON on one thread;
 - the `parallel` variants call it with NEON and the features share of `split_pipeline_threads` (`src/our/pipeline_threads.hpp`), 6 of the 18 threads on the M5 Max.
 
 Person 3's mapping chart adds the SIMD and parallel modes. In the pipeline chart's parallel line, extraction runs on the extractor pool; matching and pose stay on one thread (pose with its SIMD kernels), and the 42-unknown pose-graph solve stays on one thread.
@@ -82,6 +83,8 @@ Since December 20, every parallel part has its own thread pool (extraction, relo
 
 The features chart keeps the serial and OpenCV lines from December 12 and adds the parallel line from December 20. A rerun of `features_serial` at 500, 2000 and 3900 px on December 20 gave 57.7, 508 and 1668 ms, 6-13% below the December 12 values (61.8, 542 and 1907 ms). The code of that path did not change, so the difference is between the two sessions. In the same way, `pipeline_serial` at 3700 px took 5.99 s against 6.20 s in the CSV; `pipeline_parallel` took 0.68 s in the chart run and 0.67 s in the rerun.
 
+The pipeline chart's SIMD line was added on December 20 (`--operations pipeline --variants simd`). At 3700 px it takes 441 ms, against 680 ms for the parallel line, and it is faster than the parallel line from 2900 px up. Person 1's extractor returns the same 803 points on 1 and 6 threads for a 3700 px frame, but takes 52 ms on 1 thread and 81 ms on 6; on a 1300 px frame 6 threads are 2.7 times faster (10 ms against 27 ms). The parallel extractor therefore scales badly on large images.
+
 To repeat a measurement:
 
 ```
@@ -116,7 +119,7 @@ The other benchmarks in `bench/` (`mapping_bench.cpp`, `pose_estimation_bench.cp
 
 ## Requirements
 
-- CMake 3.25 or newer and a compiler with C++26 support (Apple clang 21 was used). Persons 1 and 2 are compiled as C++23, person 3 and the benchmark binaries as C++26.
+- CMake 3.25 or newer and a compiler with C++26 support. Everything is compiled with `-std=c++26` on Apple clang 21 (libc++ 21), which implements part of the C++26 draft.
 - Boost.Program_options. On macOS: `brew install boost`.
 - OpenCV 4.11 with `core`, `imgproc`, `imgcodecs`, `flann`, `features2d` and `calib3d`. Without `features2d` and `calib3d` the integration still builds and skips the benchmarks.
 - Python 3 with `numpy` and `matplotlib`.

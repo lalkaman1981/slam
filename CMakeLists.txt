@@ -94,8 +94,9 @@ endif ()
 set(SLAM_MODE SEQUENTIAL CACHE STRING "Default SLAM implementation variant")
 set_property(CACHE SLAM_MODE PROPERTY STRINGS SEQUENTIAL SIMD PARALLEL)
 
-#! Person 1's feature extractor: every target that compiles feature_extractor.cpp needs all of these
-set(SLAM_FEATURE_SOURCES src/our/feature_extractor.cpp src/our/kernels.cpp src/our/parallel_extractor.cpp	)
+#! Person 1's feature extractor with the shared thread pool and slam::Matrix code (pose estimation uses them too)
+set(SLAM_FEATURE_SOURCES src/our/feature_extractor.cpp src/our/kernels.cpp src/our/parallel_extractor.cpp
+	src/our/mapping/thread_pool.cpp src/our/mapping/execution_context.cpp src/our/mapping/linalg.cpp)
 find_package(Threads REQUIRED)
 
 #! Person 2 tests (plain checks, work in Release too)

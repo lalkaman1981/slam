@@ -69,9 +69,8 @@ void poseConversion() {
         twist[4] = -0.2;
         twist[5] = 0.3;
         const slam::Pose pose = slam::expSE3(twist);
-        const cv::Affine3d upstream = ::expSE3({0.15, -0.2, 0.3, angle, 0.0, 0.0});
-        checkPose(pose, slam::toMappingPose(upstream), 1e-12);
-        checkPose(slam::toMappingPose(slam::toTrackingPose(pose)), pose, 1e-12);
+        const slam::Pose upstream = ::expSE3(slam::Vec6{{0.15, -0.2, 0.3, angle, 0.0, 0.0}}); // (rho, phi)
+        checkPose(pose, upstream, 1e-12);
         checkPose(slam::composePose(pose, slam::inversePose(pose)), slam::Pose{}, 1e-10);
         const slam::Vec6 recovered = slam::logSE3(pose);
         for (std::size_t i = 0; i < 6; ++i)
