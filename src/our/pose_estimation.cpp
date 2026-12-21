@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <simd>  // C++26, experimental in GCC 16
 
 #define DEFAULT_SCALE_FACTOR 1.3
 
@@ -262,6 +263,62 @@ InlierMask selectInliers(std::span<const double> errors, double threshold) {
 	mask.reserve(errors.size());
 	for (const double e : errors) mask.push_back(e <= threshold);
 	return mask;
+}
+
+// ---------------------------------------------------------------- inlier count, scalar and std::simd
+
+namespace simd = std::simd;
+using Vd = simd::vec<double>;  // native width: 2 (SSE2, our default flags), 4 (AVX2), 8 (AVX-512)
+constexpr size_t W = Vd::size();
+
+PairsSoA toSoA(std::span<const PointPair3D> pairs) {
+	PairsSoA soa;
+	for (const auto& p : pairs) {
+		soa.ax.push_back(p.a.x); soa.ay.push_back(p.a.y); soa.az.push_back(p.a.z);
+		soa.bx.push_back(p.b.x); soa.by.push_back(p.b.y); soa.bz.push_back(p.b.z);
+	}
+	return soa;
+}
+
+// |R a_i + t - b_i|^2, same operation order as one SIMD lane below, so both round alike
+static double squaredError(const PairsSoA& p, size_t i, const cv::Matx33d& R, const cv::Vec3d& t) {
+	const double dx = R(0,0) * p.ax[i] + R(0,1) * p.ay[i] + R(0,2) * p.az[i] + t[0] - p.bx[i];
+	const double dy = R(1,0) * p.ax[i] + R(1,1) * p.ay[i] + R(1,2) * p.az[i] + t[1] - p.by[i];
+	const double dz = R(2,0) * p.ax[i] + R(2,1) * p.ay[i] + R(2,2) * p.az[i] + t[2] - p.bz[i];
+	return dx * dx + dy * dy + dz * dz;
+}
+
+size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+	ZoneScopedN("countInliersScalar");
+	const cv::Matx33d R = T_ba.rotation();
+	const cv::Vec3d t = T_ba.translation();
+	const double t2 = threshold * threshold;
+	size_t c = 0;
+#pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
+	for (size_t i = 0; i < pairs.ax.size(); ++i) c += squaredError(pairs, i, R, t) <= t2;
+	return c;
+}
+
+size_t countInliersSimd(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+	ZoneScopedN("countInliersSimd");
+	const cv::Matx33d R = T_ba.rotation();
+	const cv::Vec3d t = T_ba.translation();
+	const double t2 = threshold * threshold;
+	const std::span ax(pairs.ax), ay(pairs.ay), az(pairs.az), bx(pairs.bx), by(pairs.by), bz(pairs.bz);
+	Vd acc{};  // lane counters: one reduce at the end, not a popcount per vector (lesson 3, _acc)
+	size_t i = 0;
+	for (; i + W <= ax.size(); i += W) {
+		const Vd x = simd::unchecked_load<Vd>(ax.subspan(i, W));
+		const Vd y = simd::unchecked_load<Vd>(ay.subspan(i, W));
+		const Vd z = simd::unchecked_load<Vd>(az.subspan(i, W));
+		const Vd dx = R(0,0) * x + R(0,1) * y + R(0,2) * z + t[0] - simd::unchecked_load<Vd>(bx.subspan(i, W));
+		const Vd dy = R(1,0) * x + R(1,1) * y + R(1,2) * z + t[1] - simd::unchecked_load<Vd>(by.subspan(i, W));
+		const Vd dz = R(2,0) * x + R(2,1) * y + R(2,2) * z + t[2] - simd::unchecked_load<Vd>(bz.subspan(i, W));
+		acc += simd::select(dx * dx + dy * dy + dz * dz <= t2, Vd(1.0), Vd(0.0));  // exact below 2^53
+	}
+	auto c = static_cast<size_t>(simd::reduce(acc));
+	for (; i < ax.size(); ++i) c += squaredError(pairs, i, R, t) <= t2;  // tail: last n % W pairs
+	return c;
 }
 
 static size_t countInliers(const InlierMask& mask) {

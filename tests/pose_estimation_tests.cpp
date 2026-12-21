@@ -1,6 +1,7 @@
 // SE(3) tests; cv::Affine3d is the oracle for compose, inverse and the rotation part of exp.
 #include "pose_estimation.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <numbers>
@@ -146,6 +147,22 @@ int main() {
 		           "map observation pixel unrounded", 4);
 		checkSmall(obs.size() == 1 ? std::abs(obs[0].information - 1 / (scale * scale)) : 1.0,
 		           "map observation information", 4);
+	}
+
+	// Inlier count: scalar = SIMD = count(selectInliers(errors)), also when n % width != 0 (tail).
+	// Noise ~ threshold gives a mix of in- and outliers.
+	for (const size_t n : {0, 1, 2, 3, 5, 7, 8, 9, 201, 1000}) {
+		std::vector<PointPair3D> random;
+		for (size_t i = 0; i < n; ++i) {
+			const cv::Point3d a(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(1.0, 4.0));
+			const cv::Vec3d b = T_true * cv::Vec3d(a) + cv::Vec3d(rng.gaussian(0.03), rng.gaussian(0.03), rng.gaussian(0.03));
+			random.push_back({a, {b[0], b[1], b[2]}, i, i});
+		}
+		const PairsSoA soa = toSoA(random);
+		const auto reference = static_cast<size_t>(
+			std::ranges::count(selectInliers(computeAlignmentErrors(random, T_true), RANSAC_THRESHOLD), 1));
+		checkSmall(countInliersScalar(soa, T_true, RANSAC_THRESHOLD) == reference ? 0 : 1, "countInliersScalar", double(n));
+		checkSmall(countInliersSimd(soa, T_true, RANSAC_THRESHOLD) == reference ? 0 : 1, "countInliersSimd", double(n));
 	}
 
 	// Tracking: 200 points seen by a reference camera and the current one, both with depth images.

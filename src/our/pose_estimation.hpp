@@ -166,6 +166,17 @@ std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, c
 // cv: cv::compare(errors, threshold, mask, cv::CMP_LE) (writes 255, not 1)
 InlierMask selectInliers(std::span<const double> errors, double threshold);
 
+// SoA: one array per coordinate, so a SIMD load takes the same coordinate of consecutive pairs
+struct PairsSoA {
+	std::vector<double> ax, ay, az, bx, by, bz;
+};
+PairsSoA toSoA(std::span<const PointPair3D> pairs);
+
+// #{i : |R a_i + t - b_i|^2 <= threshold^2}; RANSAC needs only the count per hypothesis
+// cv: countNonZero(errors <= threshold), without the errors array and the sqrt
+size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold);
+size_t countInliersSimd(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold);
+
 // sample -> degenerate? -> Horn -> errors -> mask -> keep best -> refit on its inliers
 // nullopt if the best hypothesis has fewer than MIN_INLIERS
 // cv: cv::estimateAffine3D(src, dst, out, inliers, threshold, confidence) -- fits a 12-dof affine, not rigid

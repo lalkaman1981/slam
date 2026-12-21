@@ -12,6 +12,7 @@
 #define ZoneNamedN(var, name, active)
 #define ZoneTransientN(var, name, active)
 #define ZoneValue(value)
+#define TracyPlot(name, value)
 #define FrameMark
 #define SLAM_THREAD_NAME(name)
 #endif

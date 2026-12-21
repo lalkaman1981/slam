@@ -115,6 +115,10 @@ if (SLAM_BENCH_EIGEN)
 	target_link_libraries(bench_matrix_backends PRIVATE Eigen3::Eigen)
 	target_compile_definitions(bench_matrix_backends PRIVATE SLAM_BENCH_EIGEN)
 endif ()
+#! Person 2 SIMD bench (SIMD-course style): RANSAC inlier count, old vs scalar vs auto vs std::simd
+add_executable(slam_bench_inliers bench/inliers_simd.cpp src/our/pose_estimation.cpp ${SLAM_FEATURE_SOURCES})
+target_link_libraries(slam_bench_inliers PRIVATE opencv_core opencv_imgproc Threads::Threads)
+target_include_directories(slam_bench_inliers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/our)
 
 
 #! Add external packages
@@ -139,10 +143,11 @@ target_link_libraries(${PROJECT_NAME} Eigen3::Eigen)
 INSTALL(PROGRAMS
 		$<TARGET_FILE:${PROJECT_NAME}> # ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}
 		$<TARGET_FILE:bench_matrix_backends>
+		$<TARGET_FILE:slam_bench_inliers>
 		DESTINATION bin)
 
 # Define ALL_TARGETS variable to use in PVS and Sanitizers
-set(ALL_TARGETS ${PROJECT_NAME} slam_pose_estimation_tests)
+set(ALL_TARGETS ${PROJECT_NAME} slam_pose_estimation_tests slam_bench_inliers)
 
 # Include CMake setup
 include(cmake/main-config.cmake)
