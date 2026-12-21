@@ -2,8 +2,10 @@
 #include "profiling.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <simd>  // C++26, experimental in GCC 16
 
 #define DEFAULT_SCALE_FACTOR 1.3
@@ -460,6 +462,115 @@ PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 		++system.numValid;
 	}
 	return system;
+}
+
+// ---------------------------------------------------------------- pose system, scalar and std::simd
+
+ObservationsSoA toSoA(std::span<const MapObservation> observations) {
+	ObservationsSoA soa;
+	for (const auto& o : observations) {
+		soa.X.push_back(o.pointWorld.x); soa.Y.push_back(o.pointWorld.y); soa.Z.push_back(o.pointWorld.z);
+		soa.u.push_back(o.pixel.x); soa.v.push_back(o.pixel.y); soa.info.push_back(o.information);
+	}
+	return soa;
+}
+
+constexpr double MIN_PROJECT_DEPTH = 1e-9;  // project()'s limit: closer points have a NaN residual
+
+// H(r, c) = H(c, r) for c < r: the kernels sum only the upper triangle
+static void mirrorUpperTriangle(cv::Matx66d& H) {
+	for (int r = 1; r < 6; ++r)
+		for (int c = 0; c < r; ++c) H(r, c) = H(c, r);
+}
+
+// adds observations [begin, end) to s: J_u = (a0, a1, a2, a2 y - a1 z, a0 z - a2 x, a1 x - a0 y),
+// J_v = (0, c1, c2, c2 y - c1 z, -c2 x, c1 x): rows of d project/d pc * [I | -[pc]x]
+static void accumulateObservations(const ObservationsSoA& o, const cv::Matx33d& R, const cv::Vec3d& t,
+	const cv::Matx33d& K, size_t begin, size_t end, PoseSystem& s) {
+	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
+#pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
+	for (size_t i = begin; i < end; ++i) {
+		const double x = R(0,0) * o.X[i] + R(0,1) * o.Y[i] + R(0,2) * o.Z[i] + t[0];
+		const double y = R(1,0) * o.X[i] + R(1,1) * o.Y[i] + R(1,2) * o.Z[i] + t[1];
+		const double z = R(2,0) * o.X[i] + R(2,1) * o.Y[i] + R(2,2) * o.Z[i] + t[2];
+		if (z <= MIN_PROJECT_DEPTH) continue;
+		const double iz = 1.0 / z;
+		const double ru = fx * x * iz + sk * y * iz + cx - o.u[i];
+		const double rv = fy * y * iz + cy - o.v[i];
+		const double e = std::sqrt(o.info[i]) * std::sqrt(ru * ru + rv * rv);
+		const double w = (e <= HUBER_DELTA ? 1.0 : HUBER_DELTA / e) * o.info[i];
+		const double a0 = fx * iz, a1 = sk * iz, a2 = -(fx * x + sk * y) * iz * iz;
+		const double c1 = fy * iz, c2 = -fy * y * iz * iz;
+		const double Ju[6]{a0, a1, a2, a2 * y - a1 * z, a0 * z - a2 * x, a1 * x - a0 * y};
+		const double Jv[6]{0.0, c1, c2, c2 * y - c1 * z, -c2 * x, c1 * x};
+		for (int r = 0; r < 6; ++r) {
+			for (int c = r; c < 6; ++c) s.H(r, c) += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+			s.b[r] -= w * (Ju[r] * ru + Jv[r] * rv);
+		}
+		s.cost += huberCost(e);
+		++s.numValid;
+	}
+}
+
+PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("accumulatePoseSystemScalar");
+	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros()};
+	accumulateObservations(observations, T_cw.rotation(), T_cw.translation(), K, 0, observations.X.size(), s);
+	mirrorUpperTriangle(s.H);
+	return s;
+}
+
+// GCC 16's <simd> has no math functions: one sqrt per lane (sqrtpd with -fno-math-errno)
+static Vd sqrt(const Vd& x) {
+	return Vd([&](auto k) { return std::sqrt(x[k]); });
+}
+
+// the same per-point formulas as accumulateObservations; lanes behind the camera get weight 0
+PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("accumulatePoseSystemSimd");
+	const cv::Matx33d R = T_cw.rotation();
+	const cv::Vec3d t = T_cw.translation();
+	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
+	const std::span X(o.X), Y(o.Y), Z(o.Z), U(o.u), V(o.v), I(o.info);
+	std::array<Vd, 21> h{};  // lane sums of H's upper triangle, row by row
+	std::array<Vd, 6> g{};   // lane sums of b
+	Vd cost{}, valid{};
+	size_t i = 0;
+	for (; i + W <= X.size(); i += W) {
+		const Vd Xi = simd::unchecked_load<Vd>(X.subspan(i, W));
+		const Vd Yi = simd::unchecked_load<Vd>(Y.subspan(i, W));
+		const Vd Zi = simd::unchecked_load<Vd>(Z.subspan(i, W));
+		const Vd info = simd::unchecked_load<Vd>(I.subspan(i, W));
+		const Vd x = R(0,0) * Xi + R(0,1) * Yi + R(0,2) * Zi + t[0];
+		const Vd y = R(1,0) * Xi + R(1,1) * Yi + R(1,2) * Zi + t[1];
+		const Vd z = R(2,0) * Xi + R(2,1) * Yi + R(2,2) * Zi + t[2];
+		const auto front = z > MIN_PROJECT_DEPTH;
+		const Vd iz = 1.0 / simd::select(front, z, Vd(1.0));  // lanes behind stay finite; their weight is 0
+		const Vd ru = fx * x * iz + sk * y * iz + cx - simd::unchecked_load<Vd>(U.subspan(i, W));
+		const Vd rv = fy * y * iz + cy - simd::unchecked_load<Vd>(V.subspan(i, W));
+		const Vd e = sqrt(info) * sqrt(ru * ru + rv * rv);
+		const auto inner = e <= HUBER_DELTA;
+		const Vd w = simd::select(front, simd::select(inner, Vd(1.0), HUBER_DELTA / e) * info, Vd(0.0));
+		const Vd a0 = fx * iz, a1 = sk * iz, a2 = -(fx * x + sk * y) * iz * iz;
+		const Vd c1 = fy * iz, c2 = -fy * y * iz * iz;
+		const std::array<Vd, 6> Ju{a0, a1, a2, a2 * y - a1 * z, a0 * z - a2 * x, a1 * x - a0 * y};
+		const std::array<Vd, 6> Jv{Vd(0.0), c1, c2, c2 * y - c1 * z, -c2 * x, c1 * x};
+		for (size_t r = 0, k = 0; r < 6; ++r) {
+			for (size_t c = r; c < 6; ++c, ++k) h[k] += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+			g[r] -= w * (Ju[r] * ru + Jv[r] * rv);
+		}
+		const Vd huber = simd::select(inner, 0.5 * e * e, HUBER_DELTA * (e - 0.5 * HUBER_DELTA));
+		cost += simd::select(front, huber, Vd(0.0));
+		valid += simd::select(front, Vd(1.0), Vd(0.0));
+	}
+	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros(), simd::reduce(cost), static_cast<size_t>(simd::reduce(valid))};
+	for (int r = 0, k = 0; r < 6; ++r) {
+		for (int c = r; c < 6; ++c, ++k) s.H(r, c) = simd::reduce(h[k]);
+		s.b[r] = simd::reduce(g[r]);
+	}
+	accumulateObservations(o, R, t, K, i, X.size(), s);  // tail: last n % W observations
+	mirrorUpperTriangle(s.H);
+	return s;
 }
 
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0

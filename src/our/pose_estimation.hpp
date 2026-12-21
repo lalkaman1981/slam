@@ -208,6 +208,17 @@ std::vector<Jacobian26> computePoseJacobians(std::span<const MapObservation> obs
 PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 	std::span<const Jacobian26> jacobians, std::span<const MapObservation> observations);
 
+// SoA: one array per field, so a SIMD load takes the same field of consecutive observations
+struct ObservationsSoA {
+	std::vector<double> X, Y, Z, u, v, info;
+};
+ObservationsSoA toSoA(std::span<const MapObservation> observations);
+
+// accumulatePoseSystem(computeReprojectionResiduals, computePoseJacobians) in one pass, no per-point arrays
+// cv: none (solvePnPRefineLM builds J^T J internally)
+PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K);
+PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K);
+
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0
 // cv: cv::solve(H, b, delta, cv::DECOMP_CHOLESKY) (returns false if singular)
 std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6d& b, double lambda=0.0);

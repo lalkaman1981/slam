@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <span>
 #include <vector>
 
 static int failures = 0;
@@ -117,6 +118,35 @@ int main() {
 	checkSmall(refined ? std::max(0.0, refined->finalRms - 0.8) : 1.0, "refinePose rms ~ 0.71", 0);
 	checkSmall(refined && refined->initialRms > 10 && refined->numInliers > 280 ? 0 : 1, "refinePose rms drop, inliers", 0);
 
+
+	// Pose system: fused scalar and SIMD = the old residuals -> Jacobians -> accumulate path, relative 1e-12.
+	// At the perturbed start (mostly Huber outliers) and the truth (mostly inliers), weights 1.3^(-2 level), every 31st point behind the camera,
+	// n % width != 0 (tail).
+	{
+		std::vector<MapObservation> varied;
+		for (size_t i = 0; i < observations.size(); ++i) {
+			MapObservation o = observations[i];
+			o.information = std::pow(1.3, -2.0 * double(i % 4));
+			if (i % 31 == 0) {
+				const cv::Vec3d P = inversePose(start) * cv::Vec3d(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), -rng.uniform(0.0, 2.0));
+				o.pointWorld = {P[0], P[1], P[2]};
+			}
+			varied.push_back(o);
+		}
+		for (const cv::Affine3d& T : {start, T_cw})
+		for (const size_t n : {0, 1, 2, 3, 5, 7, 31, 32, 33, 300}) {
+			const std::span<const MapObservation> obs(varied.data(), n);
+			const PoseSystem old = accumulatePoseSystem(computeReprojectionResiduals(obs, T, K),
+			                                            computePoseJacobians(obs, T, K), obs);
+			const ObservationsSoA soa = toSoA(obs);
+			for (const PoseSystem& fused : {accumulatePoseSystemScalar(soa, T, K), accumulatePoseSystemSimd(soa, T, K)}) {
+				const bool same = cv::norm(fused.H - old.H) <= 1e-12 * cv::norm(old.H)
+				               && cv::norm(fused.b - old.b) <= 1e-12 * cv::norm(old.b)
+				               && std::abs(fused.cost - old.cost) <= 1e-12 * old.cost && fused.numValid == old.numValid;
+				checkSmall(same ? 0 : 1, "fused pose system = accumulatePoseSystem", double(n));
+			}
+		}
+	}
 
 	// refinePose must not "improve" by pushing points behind the camera (accept only if numValid is unchanged).
 	// Start 10 cm behind the truth; 10 weak extra points sit 3-6 cm in front of the start camera.
