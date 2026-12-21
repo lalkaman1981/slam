@@ -16,12 +16,12 @@ The setup has two parts.
 
 2. **Python driver.** `bench/run_benchmarks.py` generates synthetic inputs and runs every binary several times. It stores the times in `bench/results/times.csv` and draws one chart per operation.
 
-The binaries and all of our code they measure are compiled with `-O2`. Person 2 has a serial implementation only, so the pose chart shows our serial code against OpenCV. Person 1's extractor also has a parallel version with NEON kernels (commit `966625c`):
+The binaries and all of our code they measure are compiled with `-O2`. Person 2 has serial and SIMD (`std::simd`) versions of the RANSAC inlier count and the refinement sums; `results/pose.png` was made before the SIMD version and shows serial against OpenCV. Person 1's extractor also has a parallel version with NEON kernels (commit `966625c`):
 
 - the `serial` variants call it with `use_simd = false` and `threads = 1`, its scalar single-thread path, which is the code the December 12 serial lines measured;
 - the `parallel` variants call it with NEON and the features share of `split_pipeline_threads` (`src/our/pipeline_threads.hpp`), 6 of the 18 threads on the M5 Max.
 
-Person 3's mapping chart adds the SIMD and parallel modes. In the pipeline chart's parallel line, extraction runs on the extractor pool; matching and pose stay serial, and the 42-unknown pose-graph solve stays on one thread.
+Person 3's mapping chart adds the SIMD and parallel modes. In the pipeline chart's parallel line, extraction runs on the extractor pool; matching and pose stay on one thread (pose with its SIMD kernels), and the 42-unknown pose-graph solve stays on one thread.
 
 ## The four charts
 

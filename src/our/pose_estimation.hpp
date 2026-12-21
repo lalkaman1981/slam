@@ -6,9 +6,11 @@
 //   Pose maps p_out = R p_in + t. T_cw = world -> camera (same as OpenCV's rvec/tvec).
 //   Twist = (rho, phi): translation first, rotation last. Update: T <- expSE3(delta) * T.
 //   Residual = predicted - observed, pixels of pyramid level 0. Distances in metres.
+//   mode: Serial = scalar kernels; SerialSimd and Parallel = std::simd kernels, on the calling thread.
 // "cv:" lines name the OpenCV function to compare against (tests only, not for use here).
 
 #include "feature_extractor.hpp"
+#include "mapping/execution_mode.hpp"
 
 #include <array>
 #include <cstddef>
@@ -166,10 +168,22 @@ std::vector<double> computeAlignmentErrors(std::span<const PointPair3D> pairs, c
 // cv: cv::compare(errors, threshold, mask, cv::CMP_LE) (writes 255, not 1)
 InlierMask selectInliers(std::span<const double> errors, double threshold);
 
-// sample -> degenerate? -> Horn -> errors -> mask -> keep best -> refit on its inliers
+// SoA: one array per coordinate, so a SIMD load takes the same coordinate of consecutive pairs
+struct PairsSoA {
+	std::vector<double> ax, ay, az, bx, by, bz;
+};
+PairsSoA toSoA(std::span<const PointPair3D> pairs);
+
+// #{i : |R a_i + t - b_i|^2 <= threshold^2}; RANSAC needs only the count per hypothesis
+// cv: countNonZero(errors <= threshold), without the errors array and the sqrt
+size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold);
+size_t countInliersSimd(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold);
+
+// sample -> degenerate? -> Horn -> inlier count -> keep best -> its mask -> refit on its inliers
 // nullopt if the best hypothesis has fewer than MIN_INLIERS
 // cv: cv::estimateAffine3D(src, dst, out, inliers, threshold, confidence) -- fits a 12-dof affine, not rigid
 std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pairs,
+	slam::ExecutionMode mode=slam::ExecutionMode::Serial,
 	double threshold=RANSAC_THRESHOLD,
 	int maxIterations=RANSAC_MAX_ITERATIONS,
 	double confidence=RANSAC_CONFIDENCE,
@@ -197,15 +211,27 @@ std::vector<Jacobian26> computePoseJacobians(std::span<const MapObservation> obs
 PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 	std::span<const Jacobian26> jacobians, std::span<const MapObservation> observations);
 
+// SoA: one array per field, so a SIMD load takes the same field of consecutive observations
+struct ObservationsSoA {
+	std::vector<double> X, Y, Z, u, v, info;
+};
+ObservationsSoA toSoA(std::span<const MapObservation> observations);
+
+// accumulatePoseSystem(computeReprojectionResiduals, computePoseJacobians) in one pass, no per-point arrays
+// cv: none (solvePnPRefineLM builds J^T J internally)
+PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K);
+PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K);
+
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0
 // cv: cv::solve(H, b, delta, cv::DECOMP_CHOLESKY) (returns false if singular)
 std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6d& b, double lambda=0.0);
 
-// repeat: residuals, jacobians, H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
+// repeat: H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
 // nullopt if the system is degenerate
 // cv: cv::solvePnPRefineLM (no Huber)
 std::optional<RefineResult> refinePose(std::span<const MapObservation> observations,
-	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, int maxIterations=REFINE_MAX_ITERATIONS);
+	const cv::Affine3d& initialT_cw, const cv::Matx33d& K,
+	slam::ExecutionMode mode=slam::ExecutionMode::Serial, int maxIterations=REFINE_MAX_ITERATIONS);
 
 // ---------------------------------------------------------------- tracking
 
@@ -213,16 +239,18 @@ std::optional<RefineResult> refinePose(std::span<const MapObservation> observati
 // cv: cv::rgbd::RgbdOdometry::compute (contrib; dense); with a map: cv::solvePnPRansac + solvePnPRefineLM
 TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Affine3d& referenceT_rw,
 	const orb_matches_t& matches, std::span<const cv::Point3d> mapPoints,
-	const orb_matches_t& mapMatches, const cv::Matx33d& K);
+	const orb_matches_t& mapMatches, const cv::Matx33d& K,
+	slam::ExecutionMode mode=slam::ExecutionMode::Serial);
 
 // matches: candidate idx -> current idx. T_ba = candidate -> current, nullopt if rejected
 // cv: cv::estimateAffine3D (RANSAC) on depth; without depth: cv::findEssentialMat + cv::recoverPose
 std::optional<RansacResult> verifyLoopGeometry(const Frame& current, const Frame& candidate,
-	const orb_matches_t& matches, const cv::Matx33d& K);
+	const orb_matches_t& matches, const cv::Matx33d& K, slam::ExecutionMode mode=slam::ExecutionMode::Serial);
 
 // Candidate with the most verified inliers: T_cw = T_ck T_kw; LOST if none passes
 // cv: cv::solvePnPRansac per candidate
 TrackResult relocalizeFrame(const Frame& frame,
-	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K);
+	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K,
+	slam::ExecutionMode mode=slam::ExecutionMode::Serial);
 
 #endif //TEMPLATE_POSE_ESTIMATION_H

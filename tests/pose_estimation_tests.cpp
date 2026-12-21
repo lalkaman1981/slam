@@ -1,9 +1,11 @@
 // SE(3) tests; cv::Affine3d is the oracle for compose, inverse and the rotation part of exp.
 #include "pose_estimation.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <span>
 #include <vector>
 
 static int failures = 0;
@@ -117,6 +119,35 @@ int main() {
 	checkSmall(refined && refined->initialRms > 10 && refined->numInliers > 280 ? 0 : 1, "refinePose rms drop, inliers", 0);
 
 
+	// Pose system: fused scalar and SIMD = the old residuals -> Jacobians -> accumulate path, relative 1e-12.
+	// At the perturbed start (mostly Huber outliers) and the truth (mostly inliers), weights 1.3^(-2 level), every 31st point behind the camera,
+	// n % width != 0 (tail).
+	{
+		std::vector<MapObservation> varied;
+		for (size_t i = 0; i < observations.size(); ++i) {
+			MapObservation o = observations[i];
+			o.information = std::pow(1.3, -2.0 * double(i % 4));
+			if (i % 31 == 0) {
+				const cv::Vec3d P = inversePose(start) * cv::Vec3d(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), -rng.uniform(0.0, 2.0));
+				o.pointWorld = {P[0], P[1], P[2]};
+			}
+			varied.push_back(o);
+		}
+		for (const cv::Affine3d& T : {start, T_cw})
+		for (const size_t n : {0, 1, 2, 3, 5, 7, 31, 32, 33, 300}) {
+			const std::span<const MapObservation> obs(varied.data(), n);
+			const PoseSystem old = accumulatePoseSystem(computeReprojectionResiduals(obs, T, K),
+			                                            computePoseJacobians(obs, T, K), obs);
+			const ObservationsSoA soa = toSoA(obs);
+			for (const PoseSystem& fused : {accumulatePoseSystemScalar(soa, T, K), accumulatePoseSystemSimd(soa, T, K)}) {
+				const bool same = cv::norm(fused.H - old.H) <= 1e-12 * cv::norm(old.H)
+				               && cv::norm(fused.b - old.b) <= 1e-12 * cv::norm(old.b)
+				               && std::abs(fused.cost - old.cost) <= 1e-12 * old.cost && fused.numValid == old.numValid;
+				checkSmall(same ? 0 : 1, "fused pose system = accumulatePoseSystem", double(n));
+			}
+		}
+	}
+
 	// refinePose must not "improve" by pushing points behind the camera (accept only if numValid is unchanged).
 	// Start 10 cm behind the truth; 10 weak extra points sit 3-6 cm in front of the start camera.
 	// The good points pull the camera forward 10 cm in one step, which would put those 10 points behind it.
@@ -146,6 +177,22 @@ int main() {
 		           "map observation pixel unrounded", 4);
 		checkSmall(obs.size() == 1 ? std::abs(obs[0].information - 1 / (scale * scale)) : 1.0,
 		           "map observation information", 4);
+	}
+
+	// Inlier count: scalar = SIMD = count(selectInliers(errors)), also when n % width != 0 (tail).
+	// Noise ~ threshold gives a mix of in- and outliers.
+	for (const size_t n : {0, 1, 2, 3, 5, 7, 8, 9, 201, 1000}) {
+		std::vector<PointPair3D> random;
+		for (size_t i = 0; i < n; ++i) {
+			const cv::Point3d a(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(1.0, 4.0));
+			const cv::Vec3d b = T_true * cv::Vec3d(a) + cv::Vec3d(rng.gaussian(0.03), rng.gaussian(0.03), rng.gaussian(0.03));
+			random.push_back({a, {b[0], b[1], b[2]}, i, i});
+		}
+		const PairsSoA soa = toSoA(random);
+		const auto reference = static_cast<size_t>(
+			std::ranges::count(selectInliers(computeAlignmentErrors(random, T_true), RANSAC_THRESHOLD), 1));
+		checkSmall(countInliersScalar(soa, T_true, RANSAC_THRESHOLD) == reference ? 0 : 1, "countInliersScalar", double(n));
+		checkSmall(countInliersSimd(soa, T_true, RANSAC_THRESHOLD) == reference ? 0 : 1, "countInliersSimd", double(n));
 	}
 
 	// Tracking: 200 points seen by a reference camera and the current one, both with depth images.
@@ -184,6 +231,21 @@ int main() {
 	const TrackResult relocalized = relocalizeFrame(current, candidates, K);
 	checkSmall(relocalized.status == TrackingStatus::OK ? std::max(0.0, distance(relocalized.T_cw, T_cw_true) - 0.01) : 1.0, "relocalizeFrame pose", 0);
 	checkSmall(relocalizeFrame(current, {}, K).status == TrackingStatus::LOST ? 0 : 1, "no candidates -> LOST", 0);
+
+	// Serial and SerialSimd: same RANSAC result, same refined pose within 1e-9, same tracking result
+	{
+		using enum slam::ExecutionMode;
+		const auto serial = estimatePoseRansac(pairs, Serial), simd = estimatePoseRansac(pairs, SerialSimd);
+		checkSmall(serial && simd && serial->inliers == simd->inliers && serial->numInliers == simd->numInliers
+		           ? distance(serial->T_ba, simd->T_ba) : 1.0, "RANSAC Serial = SerialSimd", 0);
+		checkSmall(serial && serial->numInliers == size_t(std::ranges::count(serial->inliers, 1)) ? 0 : 1, "RANSAC count = mask", 0);
+		const auto r0 = refinePose(observations, start, K, Serial), r1 = refinePose(observations, start, K, SerialSimd);
+		checkSmall(r0 && r1 ? cv::norm(logSE3(composePose(inversePose(r0->T_cw), r1->T_cw))) : 1.0, "refinePose Serial = SerialSimd", 0);
+		const TrackResult t0 = trackFrame(current, reference, T_rw, trackMatches, mapPointsW, frameToMap, K, Serial);
+		const TrackResult t1 = trackFrame(current, reference, T_rw, trackMatches, mapPointsW, frameToMap, K, SerialSimd);
+		checkSmall(t0.status == t1.status && t0.inlierMatches == t1.inlierMatches ? distance(t0.T_cw, t1.T_cw) : 1.0,
+		           "trackFrame Serial = SerialSimd", 0);
+	}
 
 	std::printf("%d failures\n", failures);
 	return failures != 0;

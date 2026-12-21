@@ -2,8 +2,11 @@
 #include "profiling.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <span>
+#include <simd>  // C++26, experimental in GCC 16
 
 #define DEFAULT_SCALE_FACTOR 1.3
 
@@ -264,6 +267,62 @@ InlierMask selectInliers(std::span<const double> errors, double threshold) {
 	return mask;
 }
 
+// ---------------------------------------------------------------- inlier count, scalar and std::simd
+
+namespace simd = std::simd;
+using Vd = simd::vec<double>;  // native width: 2 (SSE2, our default flags), 4 (AVX2), 8 (AVX-512)
+constexpr size_t W = Vd::size();
+
+PairsSoA toSoA(std::span<const PointPair3D> pairs) {
+	PairsSoA soa;
+	for (const auto& p : pairs) {
+		soa.ax.push_back(p.a.x); soa.ay.push_back(p.a.y); soa.az.push_back(p.a.z);
+		soa.bx.push_back(p.b.x); soa.by.push_back(p.b.y); soa.bz.push_back(p.b.z);
+	}
+	return soa;
+}
+
+// |R a_i + t - b_i|^2, same operation order as one SIMD lane below, so both round alike
+static double squaredError(const PairsSoA& p, size_t i, const cv::Matx33d& R, const cv::Vec3d& t) {
+	const double dx = R(0,0) * p.ax[i] + R(0,1) * p.ay[i] + R(0,2) * p.az[i] + t[0] - p.bx[i];
+	const double dy = R(1,0) * p.ax[i] + R(1,1) * p.ay[i] + R(1,2) * p.az[i] + t[1] - p.by[i];
+	const double dz = R(2,0) * p.ax[i] + R(2,1) * p.ay[i] + R(2,2) * p.az[i] + t[2] - p.bz[i];
+	return dx * dx + dy * dy + dz * dz;
+}
+
+size_t countInliersScalar(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+	ZoneScopedN("countInliersScalar");
+	const cv::Matx33d R = T_ba.rotation();
+	const cv::Vec3d t = T_ba.translation();
+	const double t2 = threshold * threshold;
+	size_t c = 0;
+#pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
+	for (size_t i = 0; i < pairs.ax.size(); ++i) c += squaredError(pairs, i, R, t) <= t2;
+	return c;
+}
+
+size_t countInliersSimd(const PairsSoA& pairs, const cv::Affine3d& T_ba, double threshold) {
+	ZoneScopedN("countInliersSimd");
+	const cv::Matx33d R = T_ba.rotation();
+	const cv::Vec3d t = T_ba.translation();
+	const double t2 = threshold * threshold;
+	const std::span ax(pairs.ax), ay(pairs.ay), az(pairs.az), bx(pairs.bx), by(pairs.by), bz(pairs.bz);
+	Vd acc{};  // lane counters: one reduce at the end, not a popcount per vector (lesson 3, _acc)
+	size_t i = 0;
+	for (; i + W <= ax.size(); i += W) {
+		const Vd x = simd::unchecked_load<Vd>(ax.subspan(i, W));
+		const Vd y = simd::unchecked_load<Vd>(ay.subspan(i, W));
+		const Vd z = simd::unchecked_load<Vd>(az.subspan(i, W));
+		const Vd dx = R(0,0) * x + R(0,1) * y + R(0,2) * z + t[0] - simd::unchecked_load<Vd>(bx.subspan(i, W));
+		const Vd dy = R(1,0) * x + R(1,1) * y + R(1,2) * z + t[1] - simd::unchecked_load<Vd>(by.subspan(i, W));
+		const Vd dz = R(2,0) * x + R(2,1) * y + R(2,2) * z + t[2] - simd::unchecked_load<Vd>(bz.subspan(i, W));
+		acc += simd::select(dx * dx + dy * dy + dz * dz <= t2, Vd(1.0), Vd(0.0));  // exact below 2^53
+	}
+	auto c = static_cast<size_t>(simd::reduce(acc));
+	for (; i < ax.size(); ++i) c += squaredError(pairs, i, R, t) <= t2;  // tail: last n % W pairs
+	return c;
+}
+
 static size_t countInliers(const InlierMask& mask) {
 	return std::ranges::count(mask, 1);
 }
@@ -276,8 +335,9 @@ static int requiredIterations(size_t numInliers, size_t numPairs, double confide
 	return static_cast<int>(std::ceil(std::log(1.0 - confidence) / std::log(1.0 - w3)));
 }
 
-// sample -> degenerate? -> Horn -> errors -> mask -> keep best -> refit on its inliers
+// sample -> degenerate? -> Horn -> inlier count -> keep best -> its mask -> refit on its inliers
 std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pairs,
+	slam::ExecutionMode mode,
 	double threshold,
 	int maxIterations,
 	double confidence,
@@ -285,6 +345,8 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 	ZoneScopedN("estimatePoseRansac");
 	if (pairs.size() < 3) return std::nullopt;
 
+	const PairsSoA soa = toSoA(pairs);
+	const auto count = mode == slam::ExecutionMode::Serial ? countInliersScalar : countInliersSimd;
 	std::optional<RansacResult> best;
 	int limit = maxIterations;
 	for (int it = 0; it < limit; ++it) {
@@ -294,13 +356,14 @@ std::optional<RansacResult> estimatePoseRansac(std::span<const PointPair3D> pair
 		const auto T = estimateRigidTransform(sample);
 		if (!T) continue;
 
-		InlierMask mask = selectInliers(computeAlignmentErrors(pairs, *T), threshold);
-		const size_t n = countInliers(mask);
+		const size_t n = count(soa, *T, threshold);
 		if (best && n <= best->numInliers) continue;
-		best = RansacResult{*T, std::move(mask), n};
+		best = RansacResult{*T, {}, n};
 		limit = std::min(maxIterations, requiredIterations(n, pairs.size(), confidence));
 	}
 	if (!best || best->numInliers < MIN_INLIERS) return std::nullopt;
+	best->inliers = selectInliers(computeAlignmentErrors(pairs, best->T_ba), threshold);  // mask only for the winner
+	best->numInliers = countInliers(best->inliers);
 
 	std::vector<PointPair3D> inliers;
 	for (size_t i = 0; i < pairs.size(); ++i)
@@ -405,6 +468,115 @@ PoseSystem accumulatePoseSystem(std::span<const cv::Point2d> residuals,
 	return system;
 }
 
+// ---------------------------------------------------------------- pose system, scalar and std::simd
+
+ObservationsSoA toSoA(std::span<const MapObservation> observations) {
+	ObservationsSoA soa;
+	for (const auto& o : observations) {
+		soa.X.push_back(o.pointWorld.x); soa.Y.push_back(o.pointWorld.y); soa.Z.push_back(o.pointWorld.z);
+		soa.u.push_back(o.pixel.x); soa.v.push_back(o.pixel.y); soa.info.push_back(o.information);
+	}
+	return soa;
+}
+
+constexpr double MIN_PROJECT_DEPTH = 1e-9;  // project()'s limit: closer points have a NaN residual
+
+// H(r, c) = H(c, r) for c < r: the kernels sum only the upper triangle
+static void mirrorUpperTriangle(cv::Matx66d& H) {
+	for (int r = 1; r < 6; ++r)
+		for (int c = 0; c < r; ++c) H(r, c) = H(c, r);
+}
+
+// adds observations [begin, end) to s: J_u = (a0, a1, a2, a2 y - a1 z, a0 z - a2 x, a1 x - a0 y),
+// J_v = (0, c1, c2, c2 y - c1 z, -c2 x, c1 x): rows of d project/d pc * [I | -[pc]x]
+static void accumulateObservations(const ObservationsSoA& o, const cv::Matx33d& R, const cv::Vec3d& t,
+	const cv::Matx33d& K, size_t begin, size_t end, PoseSystem& s) {
+	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
+#pragma GCC novector  // serial baseline: if GCC vectorized it, serial vs SIMD would measure nothing
+	for (size_t i = begin; i < end; ++i) {
+		const double x = R(0,0) * o.X[i] + R(0,1) * o.Y[i] + R(0,2) * o.Z[i] + t[0];
+		const double y = R(1,0) * o.X[i] + R(1,1) * o.Y[i] + R(1,2) * o.Z[i] + t[1];
+		const double z = R(2,0) * o.X[i] + R(2,1) * o.Y[i] + R(2,2) * o.Z[i] + t[2];
+		if (z <= MIN_PROJECT_DEPTH) continue;
+		const double iz = 1.0 / z;
+		const double ru = fx * x * iz + sk * y * iz + cx - o.u[i];
+		const double rv = fy * y * iz + cy - o.v[i];
+		const double e = std::sqrt(o.info[i]) * std::sqrt(ru * ru + rv * rv);
+		const double w = (e <= HUBER_DELTA ? 1.0 : HUBER_DELTA / e) * o.info[i];
+		const double a0 = fx * iz, a1 = sk * iz, a2 = -(fx * x + sk * y) * iz * iz;
+		const double c1 = fy * iz, c2 = -fy * y * iz * iz;
+		const double Ju[6]{a0, a1, a2, a2 * y - a1 * z, a0 * z - a2 * x, a1 * x - a0 * y};
+		const double Jv[6]{0.0, c1, c2, c2 * y - c1 * z, -c2 * x, c1 * x};
+		for (int r = 0; r < 6; ++r) {
+			for (int c = r; c < 6; ++c) s.H(r, c) += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+			s.b[r] -= w * (Ju[r] * ru + Jv[r] * rv);
+		}
+		s.cost += huberCost(e);
+		++s.numValid;
+	}
+}
+
+PoseSystem accumulatePoseSystemScalar(const ObservationsSoA& observations, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("accumulatePoseSystemScalar");
+	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros()};
+	accumulateObservations(observations, T_cw.rotation(), T_cw.translation(), K, 0, observations.X.size(), s);
+	mirrorUpperTriangle(s.H);
+	return s;
+}
+
+// GCC 16's <simd> has no math functions: one sqrt per lane (sqrtpd with -fno-math-errno)
+static Vd sqrt(const Vd& x) {
+	return Vd([&](auto k) { return std::sqrt(x[k]); });
+}
+
+// the same per-point formulas as accumulateObservations; lanes behind the camera get weight 0
+PoseSystem accumulatePoseSystemSimd(const ObservationsSoA& o, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
+	ZoneScopedN("accumulatePoseSystemSimd");
+	const cv::Matx33d R = T_cw.rotation();
+	const cv::Vec3d t = T_cw.translation();
+	const double fx = K(0,0), sk = K(0,1), cx = K(0,2), fy = K(1,1), cy = K(1,2);
+	const std::span X(o.X), Y(o.Y), Z(o.Z), U(o.u), V(o.v), I(o.info);
+	std::array<Vd, 21> h{};  // lane sums of H's upper triangle, row by row
+	std::array<Vd, 6> g{};   // lane sums of b
+	Vd cost{}, valid{};
+	size_t i = 0;
+	for (; i + W <= X.size(); i += W) {
+		const Vd Xi = simd::unchecked_load<Vd>(X.subspan(i, W));
+		const Vd Yi = simd::unchecked_load<Vd>(Y.subspan(i, W));
+		const Vd Zi = simd::unchecked_load<Vd>(Z.subspan(i, W));
+		const Vd info = simd::unchecked_load<Vd>(I.subspan(i, W));
+		const Vd x = R(0,0) * Xi + R(0,1) * Yi + R(0,2) * Zi + t[0];
+		const Vd y = R(1,0) * Xi + R(1,1) * Yi + R(1,2) * Zi + t[1];
+		const Vd z = R(2,0) * Xi + R(2,1) * Yi + R(2,2) * Zi + t[2];
+		const auto front = z > MIN_PROJECT_DEPTH;
+		const Vd iz = 1.0 / simd::select(front, z, Vd(1.0));  // lanes behind stay finite; their weight is 0
+		const Vd ru = fx * x * iz + sk * y * iz + cx - simd::unchecked_load<Vd>(U.subspan(i, W));
+		const Vd rv = fy * y * iz + cy - simd::unchecked_load<Vd>(V.subspan(i, W));
+		const Vd e = sqrt(info) * sqrt(ru * ru + rv * rv);
+		const auto inner = e <= HUBER_DELTA;
+		const Vd w = simd::select(front, simd::select(inner, Vd(1.0), HUBER_DELTA / e) * info, Vd(0.0));
+		const Vd a0 = fx * iz, a1 = sk * iz, a2 = -(fx * x + sk * y) * iz * iz;
+		const Vd c1 = fy * iz, c2 = -fy * y * iz * iz;
+		const std::array<Vd, 6> Ju{a0, a1, a2, a2 * y - a1 * z, a0 * z - a2 * x, a1 * x - a0 * y};
+		const std::array<Vd, 6> Jv{Vd(0.0), c1, c2, c2 * y - c1 * z, -c2 * x, c1 * x};
+		for (size_t r = 0, k = 0; r < 6; ++r) {
+			for (size_t c = r; c < 6; ++c, ++k) h[k] += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+			g[r] -= w * (Ju[r] * ru + Jv[r] * rv);
+		}
+		const Vd huber = simd::select(inner, 0.5 * e * e, HUBER_DELTA * (e - 0.5 * HUBER_DELTA));
+		cost += simd::select(front, huber, Vd(0.0));
+		valid += simd::select(front, Vd(1.0), Vd(0.0));
+	}
+	PoseSystem s{cv::Matx66d::zeros(), cv::Vec6d::zeros(), simd::reduce(cost), static_cast<size_t>(simd::reduce(valid))};
+	for (int r = 0, k = 0; r < 6; ++r) {
+		for (int c = r; c < 6; ++c, ++k) s.H(r, c) = simd::reduce(h[k]);
+		s.b[r] = simd::reduce(g[r]);
+	}
+	accumulateObservations(o, R, t, K, i, X.size(), s);  // tail: last n % W observations
+	mirrorUpperTriangle(s.H);
+	return s;
+}
+
 // (H + lambda diag H) delta = b by LDL^T; nullopt if a pivot is ~0
 std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6d& b, double lambda) {
 	ZoneScopedN("solvePoseIncrement");
@@ -437,11 +609,6 @@ std::optional<cv::Vec6d> solvePoseIncrement(const cv::Matx66d& H, const cv::Vec6
 	return x;
 }
 
-static PoseSystem systemAt(std::span<const MapObservation> observations, const cv::Affine3d& T_cw, const cv::Matx33d& K) {
-	return accumulatePoseSystem(computeReprojectionResiduals(observations, T_cw, K),
-	                            computePoseJacobians(observations, T_cw, K), observations);
-}
-
 // rms = sqrt(mean |r|^2) over valid r;  inliers: sqrt(info) |r| <= HUBER_DELTA
 static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> observations,
 	const cv::Affine3d& T_cw, const cv::Matx33d& K) {
@@ -458,12 +625,14 @@ static std::pair<double, size_t> rmsAndInliers(std::span<const MapObservation> o
 	return {valid ? std::sqrt(sum / valid) : 0.0, inliers};
 }
 
-// repeat: residuals, jacobians, H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
+// repeat: H b, solve, T <- exp(delta) T; on cost increase reject and raise lambda
 std::optional<RefineResult> refinePose(std::span<const MapObservation> observations,
-	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, int maxIterations) {
+	const cv::Affine3d& initialT_cw, const cv::Matx33d& K, slam::ExecutionMode mode, int maxIterations) {
 	ZoneScopedN("refinePose");
 	cv::Affine3d T = initialT_cw;
-	PoseSystem system = systemAt(observations, T, K);
+	const ObservationsSoA soa = toSoA(observations);
+	const auto systemAt = mode == slam::ExecutionMode::Serial ? accumulatePoseSystemScalar : accumulatePoseSystemSimd;
+	PoseSystem system = systemAt(soa, T, K);
 	if (system.numValid < 3) return std::nullopt;  // 6 dof need at least 3 points
 
 	double lambda = 1e-4;
@@ -475,7 +644,7 @@ std::optional<RefineResult> refinePose(std::span<const MapObservation> observati
 			continue;
 		}
 		const cv::Affine3d candidate = composePose(expSE3(*delta), T);
-		const PoseSystem next = systemAt(observations, candidate, K);
+		const PoseSystem next = systemAt(soa, candidate, K);
 		if (next.numValid == system.numValid && next.cost < system.cost) {  // losing points must not count as lower cost
 			T = candidate;
 			system = next;
@@ -504,14 +673,14 @@ static orb_matches_t inlierMatches(std::span<const PointPair3D> pairs, const Inl
 // RANSAC T_cr -> T_cw = T_cr T_rw -> refinePose on map observations -> OK / LOST
 TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Affine3d& referenceT_rw,
 	const orb_matches_t& matches, std::span<const cv::Point3d> mapPoints,
-	const orb_matches_t& mapMatches, const cv::Matx33d& K) {
+	const orb_matches_t& mapMatches, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("trackFrame");
 	const auto pairs = build3DCorrespondences(reference, frame, matches, K);
-	const auto ransac = estimatePoseRansac(pairs);
+	const auto ransac = estimatePoseRansac(pairs, mode);
 	if (!ransac) return {};
 
 	TrackResult result{TrackingStatus::OK, composePose(ransac->T_ba, referenceT_rw), inlierMatches(pairs, ransac->inliers)};
-	const auto refined = refinePose(buildMapObservations(frame, mapPoints, mapMatches), result.T_cw, K);
+	const auto refined = refinePose(buildMapObservations(frame, mapPoints, mapMatches), result.T_cw, K, mode);
 	if (refined && refined->numInliers >= MIN_INLIERS)  // otherwise the RANSAC pose stands: map matches may be bad
 		result.T_cw = refined->T_cw;
 	return result;
@@ -519,20 +688,20 @@ TrackResult trackFrame(const Frame& frame, const Frame& reference, const cv::Aff
 
 // T_ba = candidate -> current, nullopt if rejected
 std::optional<RansacResult> verifyLoopGeometry(const Frame& current, const Frame& candidate,
-	const orb_matches_t& matches, const cv::Matx33d& K) {
+	const orb_matches_t& matches, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("verifyLoopGeometry");
-	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K));
+	return estimatePoseRansac(build3DCorrespondences(candidate, current, matches, K), mode);
 }
 
 // Candidate with the most verified inliers: T_cw = T_ck T_kw; LOST if none passes
 TrackResult relocalizeFrame(const Frame& frame,
-	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K) {
+	std::span<const RelocalizationCandidate> candidates, const cv::Matx33d& K, slam::ExecutionMode mode) {
 	ZoneScopedN("relocalizeFrame");
 	TrackResult best;
 	size_t bestInliers = 0;
 	for (const auto& c : candidates) {
 		const auto pairs = build3DCorrespondences(c.keyframe, frame, c.matches, K);
-		const auto ransac = estimatePoseRansac(pairs);
+		const auto ransac = estimatePoseRansac(pairs, mode);
 		if (!ransac || ransac->numInliers <= bestInliers) continue;
 		bestInliers = ransac->numInliers;
 		best = {TrackingStatus::OK, composePose(ransac->T_ba, c.T_cw), inlierMatches(pairs, ransac->inliers)};

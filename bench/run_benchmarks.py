@@ -30,7 +30,7 @@ RESULTS = HERE / "results"  # changed with --results
 # operation -> variants, in legend order
 VARIANTS = {
     "features": ["serial", "opencv", "parallel"],
-    "pose": ["serial", "opencv"],
+    "pose": ["serial", "opencv", "simd"],
     "mapping": ["serial", "opencv", "simd", "parallel"],
     "pipeline": ["serial", "opencv", "parallel"],
 }
